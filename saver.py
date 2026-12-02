@@ -479,6 +479,13 @@ class _UniqueName(yt_dlp.postprocessor.PostProcessor):
                               for f in (info.get("requested_formats") or [info])])
         info["title"] = _better_title(info)
         base = info["title"]
+        if self.job.get("part"):   # just a part: its times in the name, and how ffmpeg cuts it (see _part_args)
+            info["saver_part"] = part_label(*self.job["part"])
+            self.job.update(title=base, thumbnail=info.get("thumbnail") or self.job["thumbnail"],
+                            uploader=info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+                            duration=info.get("duration") or 0,
+                            site=site_of(self.job["url"], info.get("extractor_key", "")))
+            self._downloader.params["external_downloader_args"] = {"ffmpeg_o": _part_args(self.job, info)}
         # the day it was posted (sites keep only that, not the day it was filmed): at the start of the name when
         # the setting is on, and kept in the saved list either way (so "Add dates" needs no lookup later)
         self.job["posted"] = _day_of(info)
@@ -597,6 +604,8 @@ try:
             _PROCS.setdefault(threading.get_ident(), set()).add(self)
 
     _ffpp.Popen = _TrackedPopen
+    import yt_dlp.downloader.external as _extfd   # ffmpeg cutting "just a part" straight from the site
+    _extfd.Popen = _TrackedPopen
 except Exception:
     pass
 
@@ -641,7 +650,8 @@ def _new_job(url, quality, jid=None, **keep):
     job = {"id": jid or uuid.uuid4().hex[:10], "url": url, "site": site_of(url), "quality": quality,
            "quality_label": QUALITIES[quality][0], "status": "waiting", "detail": "Waiting…", "progress": 0, "title": "",
            "thumbnail": "", "uploader": "", "duration": 0, "count": 1, "index": 1, "paths": [], "error": "",
-           "added": time.time(), "size": 0, "got": 0, "pending": [], "vids": [], "_cancel": False, "_pause": False,
+           "added": time.time(), "size": 0, "got": 0, "pending": [], "vids": [], "part": None, "whole": False, "cut": False,
+           "_cancel": False, "_pause": False,
            "_done": threading.Event(), "_after": None}
     job.update({k: v for k, v in keep.items() if k in job and v is not None and k not in ("id", "url", "quality")})
     return job
@@ -653,16 +663,18 @@ def _start(job):
     threading.Thread(target=_run, args=(job,), daemon=True).start()
 
 
-def add(links, quality=None):
+def add(links, quality=None, part=None):
+    """part: (start, end) in seconds to save just that part of the (one) video, else the whole video."""
     made = []
     for url in links:
-        same = [j for j in JOBS.values() if j["url"] == url and j["status"] in ("waiting", "working", "paused")]
+        same = [j for j in JOBS.values() if j["url"] == url and j.get("part") == part
+                and j["status"] in ("waiting", "working", "paused")]
         if same:  # already saving it, or paused: pasting it again carries on
             if same[0]["status"] == "paused":
                 resume(same[0]["id"])
                 made.append(same[0]["id"])
             continue
-        job = _new_job(url, quality)
+        job = _new_job(url, quality, part=part)
         _start(job)
         made.append(job["id"])
     return made
@@ -712,7 +724,8 @@ def retry(jid):
     j = JOBS.get(jid)
     if not j or j["status"] in ("waiting", "working"):
         return []
-    fresh = _new_job(j["url"], j["quality"], jid=jid, title=j.get("title"), thumbnail=j.get("thumbnail"))
+    fresh = _new_job(j["url"], j["quality"], jid=jid, title=j.get("title"), thumbnail=j.get("thumbnail"),
+                     part=j.get("part"))
     fresh["_after"] = j["_done"]
     _start(fresh)
     return [jid]
@@ -730,7 +743,7 @@ def busy():
 
 # ---------------------------------------------------------------- paused / unfinished saves survive a restart
 _QUEUE_KEYS = ("title", "thumbnail", "site", "uploader", "duration", "added", "size", "got", "progress", "pending",
-               "vids", "count", "index")
+               "vids", "count", "index", "part", "whole", "cut")
 _queue_lock = threading.Lock()
 _restored = False
 
@@ -881,6 +894,7 @@ def _work(job):
     done_paths = []
     log = _Log(job)
     mine = set()   # file names this download reserved
+    part = job.get("part")
 
     def hook(d):
         if job["_cancel"]:
@@ -895,13 +909,17 @@ def _work(job):
         n, i = info.get("n_entries") or info.get("playlist_count"), info.get("playlist_index")
         if n and i:
             job.update(count=n, index=i)
+        if part and not job.get("whole"):   # ffmpeg cuts the part in one go; _watch_part shows how far it got
+            if d.get("status") == "finished":
+                job["detail"] = "Finishing…"
+            return
         if d.get("status") in ("downloading", "finished"):
             _count_size(job, info, d)
         if d.get("status") == "downloading":
             tot = d.get("total_bytes") or d.get("total_bytes_estimate")
-            part = d.get("downloaded_bytes", 0) / tot if tot else 0
+            frac = d.get("downloaded_bytes", 0) / tot if tot else 0
             each = 100 / max(1, job["count"])
-            job["progress"] = min(97, round((job["index"] - 1) * each + part * each * 0.95))
+            job["progress"] = min(97, round((job["index"] - 1) * each + frac * each * 0.95))
             sp, eta = d.get("speed"), d.get("eta")
             extra = (f" · {sp / 1e6:.1f} MB/s" if sp else "") + (f" · {int(eta)} s left" if eta else "")
             many = f" ({job['index']} of {job['count']})" if job["count"] > 1 else ""
@@ -923,7 +941,7 @@ def _work(job):
         opts = {
             "paths": {"home": folder, "temp": os.path.join(PARTIAL, job["id"])},  # this save's own pieces
             "outtmpl": (safe_name(job["site"], 40) + "/" if s["site_folders"] else "")
-                       + "%(saver_date|)s%(playlist_index&{} - |)s%(title).90B.%(ext)s",
+                       + "%(saver_date|)s%(playlist_index&{} - |)s%(title).90B%(saver_part|)s.%(ext)s",
             "windowsfilenames": True,
             "ffmpeg_location": FFMPEG, "js_runtimes": JS_RUNTIMES, "quiet": True, "no_warnings": True,
             "noplaylist": True, "playlistend": 300, "retries": 15, "fragment_retries": 15, "continuedl": True,
@@ -950,6 +968,14 @@ def _work(job):
         if s["browser"]:
             prof = login_profile(s["browser"], job["site"])
             opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
+        if part and not job.get("whole"):
+            # only that stretch is fetched: ffmpeg reads the site's file from the start time (the site sends just
+            # those bytes) and stops at the end time. The picture is made again from the exact first frame, so the
+            # part starts and ends on the second you picked (see _part_args for the quality)
+            opts.update(download_ranges=yt_dlp.utils.download_range_func(None, [tuple(part)]),
+                        force_keyframes_at_cuts=bool(height))
+            os.makedirs(os.path.join(PARTIAL, job["id"]), exist_ok=True)
+            threading.Thread(target=_watch_part, args=(job,), daemon=True).start()
         pending = job.get("pending") or []
         photos, video_error, vids = [], None, []
         if pending and all(os.path.exists(p) for p in pending):
@@ -958,12 +984,33 @@ def _work(job):
         elif _yt_post(job["url"]):   # a YouTube post holds photos (yt-dlp doesn't read posts)
             photos = save_photos(job, s, folder)
         else:
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
+            def download(o):
+                with yt_dlp.YoutubeDL(o) as ydl:
                     log.ydl = ydl
                     job["date_in_name"] = bool(s.get("date_in_name"))
                     ydl.add_post_processor(_UniqueName(ydl, job, mine), when="video")
-                    info = ydl.extract_info(job["url"], download=True)
+                    return ydl.extract_info(job["url"], download=True)
+            try:
+                try:
+                    info = download(opts)
+                    if part and not job.get("whole") and not done_paths and not job.get("already") \
+                            and not job["_cancel"]:
+                        raise RuntimeError(log.errors[-1] if log.errors else "The part couldn't be cut from the site")
+                except Cancelled:
+                    raise
+                except Exception:
+                    if not part or job.get("whole") or job["_cancel"]:
+                        raise
+                    # the site wouldn't send just the part (or stalled): get the whole video, then cut the part here
+                    for k in ("download_ranges", "force_keyframes_at_cuts"):
+                        opts.pop(k, None)
+                    done_paths.clear()
+                    log.errors.clear()
+                    job.update(whole=True, progress=3, size=0, got=0, detail="Getting the whole video to cut your part from it…")
+                    job.pop("_parts", None)
+                    _save_queue()
+                    shutil.rmtree(os.path.join(PARTIAL, job["id"]), ignore_errors=True)   # ffmpeg's half piece
+                    info = download(opts)
                 if job["_cancel"]:
                     raise Cancelled()
                 if info and not job["title"]:
@@ -980,7 +1027,7 @@ def _work(job):
             except Cancelled:
                 raise
             except Exception as e:   # no video here: it may be a photo post (or the photo downloader knows the site)
-                if job["_cancel"] or not photo_link(job["url"]):
+                if job["_cancel"] or part or not photo_link(job["url"]):
                     raise
                 video_error = e
             if video_error is not None:
@@ -993,8 +1040,13 @@ def _work(job):
                            else video_error)
                 if not photos:
                     raise video_error
-            elif height and MIXED.search(job["url"]):   # a carousel / post with videos AND photos: the photos too
+            elif height and not part and MIXED.search(job["url"]):   # a post with videos AND photos: the photos too
                 photos = save_photos(job, s, folder, quiet=True)
+        if part and job.get("whole") and not job.get("already") and not job.get("cut"):
+            job["pending"] = list(dict.fromkeys(done_paths))   # paused while cutting: Resume cuts these again
+            _save_queue()
+            done_paths = [_cut_local(job, p) for p in dict.fromkeys(done_paths)]
+            job["cut"] = True
         job.update(pending=list(dict.fromkeys(done_paths)), vids=vids)
         final = []
         for k, p in enumerate(dict.fromkeys(done_paths)):
@@ -1032,7 +1084,7 @@ def _work(job):
                      os.path.splitext(os.path.basename(final[0]))[0], "uploader": job["uploader"],
                      "thumbnail": job["thumbnail"], "quality": label if videos else "Photos", "height": got,
                      "duration": (job["duration"] or dur) if videos else 0, "paths": final, "saved": time.time(),
-                     "posted": job.get("posted", ""), "photos": len(photos)})
+                     "posted": job.get("posted", ""), "photos": len(photos), "part": part})
         if s["notify"]:
             notify(f"Saved to {os.path.basename(folder)}", job["title"] or os.path.basename(final[0]))
         if s["reveal_when_done"]:
@@ -1060,6 +1112,175 @@ def _stopped(job):
     else:
         job.update(status="cancelled", detail="Stopped", progress=0)
         _drop_partial(job["id"])
+
+
+# ---------------------------------------------------------------- just a part of a video
+# You pick a start and an end (in the preview, or by typing the times) and only that stretch is saved: yt-dlp hands
+# the part to ffmpeg, which asks the site for the bytes from the start time on and stops at the end time, so a 30 s
+# piece of a 2-hour video takes seconds. The picture is encoded again (at a very high quality) so the part starts
+# exactly on the frame you picked instead of the nearest keyframe.
+def _clock(t, sep=":"):
+    t = int(t)
+    h, m, s = t // 3600, t % 3600 // 60, t % 60
+    return f"{h}{sep}{m:02d}{sep}{s:02d}" if h else f"{m}{sep}{s:02d}"
+
+
+def part_label(start, end):
+    """ " (1.23-2.05)" for the file name (a ':' isn't allowed in names)."""
+    return f" ({_clock(start, '.')}-{_clock(end + 0.999, '.')})"
+
+
+def _part_args(job, info):
+    """ffmpeg's settings for the part: the picture made again at a quality you can't tell from the original (the Mac's
+    hardware encoder for 1440p / 4K, which is many times faster), H.264 + AAC so it plays everywhere, and how far it got
+    written to a file for _watch_part."""
+    prog = ["-progress", os.path.join(PARTIAL, job["id"], "progress.txt")]
+    if (info.get("vcodec") or "none") == "none" and not info.get("requested_formats"):
+        return prog   # only sound (MP3): cut as it is
+    h = min(info.get("width") or 0, info.get("height") or 0) or info.get("height") or 0
+    video = (["-c:v", "h264_videotoolbox", "-b:v", "45M" if h >= 2000 else "24M", "-pix_fmt", "yuv420p"]
+             if MAC and h >= 1400 else ["-c:v", "libx264", "-crf", "17", "-preset", "fast", "-pix_fmt", "yuv420p"])
+    out = video + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    if (info.get("ext") or "mp4") not in ("mp4", "m4v", "mov"):
+        out += ["-f", "mp4"]
+    return out + prog
+
+
+def _watch_part(job):
+    """While ffmpeg cuts the part: how far it is (from its progress file) and how big the part is so far."""
+    folder = os.path.join(PARTIAL, job["id"])
+    prog = os.path.join(folder, "progress.txt")
+    start, end = job["part"]
+    began, moved, last = None, time.time(), None
+    while not job["_done"].is_set() and job["status"] == "working" and not job["_cancel"] and not job.get("whole"):
+        time.sleep(0.5)
+        try:
+            with open(prog, errors="ignore") as f:
+                text = f.read()[-2000:]
+        except OSError:
+            continue   # ffmpeg hasn't started yet
+        began = began or time.time()
+        length = max(0.1, min(end, job.get("duration") or end) - start)
+        us = re.findall(r"out_time_us=(\d+)", text)
+        frac = min(1.0, int(us[-1]) / 1e6 / length) if us else 0
+        size = 0
+        for name in os.listdir(folder):
+            if name != "progress.txt":
+                try:
+                    size += os.path.getsize(os.path.join(folder, name))
+                except OSError:
+                    pass
+        if job["status"] != "working" or job["_cancel"]:
+            break
+        if (frac, size) != last:
+            last, moved = (frac, size), time.time()
+        elif time.time() - max(moved, began) > 60 and frac == 0 and (job.get("duration") or 0) <= 900:
+            # nothing came in for a minute: this site doesn't hand out just a part. Stop ffmpeg; _work then gets the
+            # whole video and cuts the part out on this computer (only for videos up to 15 minutes: a long one just
+            # waits, so a slow start never turns into downloading 2 hours)
+            job["detail"] = "The site won't send just the part: getting the whole video instead…"
+            _kill_work(job)
+            break
+        job["got"] = size
+        job["progress"] = min(97, 3 + round(frac * 92))
+        job["detail"] = (f"Saving your part ({_clock(start)}–{_clock(end + 0.999)}) · {round(frac * 100)}%"
+                         + (f" · {nice_size(size)} so far" if size >= 100_000 else ""))
+        if "progress=end" in text:
+            job["detail"] = "Finishing…"
+            break
+
+
+def _cut_local(job, path):
+    """Cuts the part out of a whole video saved under the part's name (when the site wouldn't send just the part)."""
+    start, end = job["part"]
+    vcodec, short, _, dur = media_info(path)
+    job.update(detail="Cutting your part out…", progress=97)
+    stem, ext = os.path.splitext(path)
+    video = bool(vcodec)
+    out = stem + (".mp4" if video else ext)
+    tmp = stem + ".converting" + (".mp4" if video else ext)
+    codec = (_part_args(job, {"vcodec": vcodec, "width": short, "height": short, "ext": "mp4"})[:-2] if video
+             else ["-c:a", "copy"])
+    proc = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", path,
+                             "-t", f"{min(end, dur or end) - start:.3f}"] + codec + [tmp], **_NOWIN)
+    _PROCS.setdefault(threading.get_ident(), set()).add(proc)
+    rc = proc.wait()
+    if job["_cancel"]:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise Cancelled()
+    if rc != 0 or not os.path.exists(tmp):
+        raise RuntimeError("Couldn't cut the part out of the video")
+    os.replace(tmp, out)
+    if out != path and os.path.exists(path):
+        os.remove(path)
+    return out
+
+
+# the preview you pick the part in: a small copy streamed from the site through this app (so logins and the site's
+# own headers work, and nothing is saved), kept for 30 minutes
+PREVIEWS = {}
+_preview_lock = threading.Lock()
+
+
+def preview(url):
+    """Looks at a link for "Just a part": title, length, and a small playable copy when the site has one."""
+    s = load_settings()
+    site = site_of(url)
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
+            "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log(),
+            # a small file with picture and sound that any player can play (H.264 first: Windows can't play H.265
+            # without an extra), else a picture-only one; a stream of pieces (HLS) gives no preview
+            "format": "/".join(f"{k}[protocol=https]{h}{c}{a}" for k, a in (("b", "[acodec!=none]"), ("bv", ""))
+                               for c in ("[vcodec~='^(avc|h264)']", "[vcodec!=none]") for h in ("[height<=540]", ""))
+                      + "/b/bv*"}
+    if s["browser"]:
+        prof = login_profile(s["browser"], site)
+        opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
+    ydl = yt_dlp.YoutubeDL(opts)
+    try:
+        info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        ydl.close()
+        low = str(e).lower()
+        if _yt_post(url) or (("no video" in low or "unsupported url" in low) and photo_link(url)):
+            return {"error": "This post has no video to take a part from (it's photos or text). Save it as usual."}
+        if "timed out" in low or "connection" in low:
+            return {"error": f"{site} didn't answer in time (slow internet?). Try again."}
+        return {"error": _friendly_error(e, {"site": site}, s["browser"])}
+    if info.get("entries") is not None:
+        ydl.close()
+        return {"error": "This link is a list of videos. Open the one you want and copy its own link."}
+    if info.get("is_live"):
+        ydl.close()
+        return {"error": "This is a live stream: a part can only be saved once it has ended."}
+    playable = (info.get("url") and info.get("protocol") in ("https", "http") and not info.get("requested_formats")
+                and (info.get("vcodec") or "") != "none")
+    pid = uuid.uuid4().hex[:12]
+    with _preview_lock:
+        for k in [k for k, p in PREVIEWS.items() if time.time() - p["t"] > 1800] + list(PREVIEWS)[:-5]:
+            old = PREVIEWS.pop(k, None)
+            if old:
+                old["ydl"].close()
+        PREVIEWS[pid] = {"ydl": ydl, "url": info.get("url") if playable else "", "t": time.time(),
+                         "headers": dict(info.get("http_headers") or {})}
+    return {"pid": pid, "url": info.get("webpage_url") or url, "title": _better_title(info) or info.get("id", ""),
+            "duration": info.get("duration") or 0, "thumbnail": info.get("thumbnail") or "",
+            "site": site_of(url, info.get("extractor_key", "")), "preview": bool(playable),
+            "sound": bool(playable) and (info.get("acodec") or "") != "none"}
+
+
+def preview_open(pid, rng=None):
+    """The preview's bytes from the site (the part the player asks for), or None if the preview is gone."""
+    p = PREVIEWS.get(pid)
+    if not p or not p["url"]:
+        return None
+    p["t"] = time.time()
+    from yt_dlp.networking import Request
+    headers = dict(p["headers"])
+    if rng:
+        headers["Range"] = rng
+    return p["ydl"].urlopen(Request(p["url"], headers=headers))
 
 
 # ---------------------------------------------------------------- photos

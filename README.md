@@ -20,6 +20,15 @@ the Dock. Close the window or press ⌘Q to quit.
 
 Videos go to **Downloads › Video Saver** until you press **Change…** and pick another folder.
 
+**✂ Just a part:** paste the link and press **✂ Just a part** (or ✂ on a saved video). A small preview plays from
+the site (nothing is saved); press **Start here** and **End here**, or type the times (`1:23`, `1:02:03`), check it
+with **▶ Play the part**, pick the quality and press **Save this part**. Only that stretch is downloaded (yt-dlp's
+`download_ranges`: ffmpeg asks the site for the bytes from the start time on), so a 30 s piece of a 2-hour video takes
+seconds and a few MB. The picture is encoded again (`force_keyframes_at_cuts`; libx264 CRF 17, or the Mac's hardware
+encoder at 24/45 Mbit/s for 1440p/4K) so it starts and ends on the exact frame. The name gets the times:
+`Title (1.23-2.05).mp4`. Sites with only a stream of pieces (HLS) have no preview: type the times. Instagram's
+preview has no sound (the saved part has). Pause on a part starts the part again on Resume (parts are short).
+
 **Pause / Resume:** a save that's running has **Pause** and **Stop**. Pause keeps what came in so far (each save has
 its own folder in `<data>/partial/<id>`); **Resume** carries on from there. Paused saves stay paused after quitting
 or restarting the Mac, and saves that were still running when you quit carry on by themselves next time

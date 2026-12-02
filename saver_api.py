@@ -2,7 +2,7 @@
 import os
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 import saver
 
@@ -31,7 +31,50 @@ async def add(req: Request):
     if not links:
         return JSONResponse({"error": "No link found. Copy the video's link (Share → Copy link) and paste it here."},
                             400)
-    return {"added": saver.add(links, body.get("quality")), "links": links}
+    part = body.get("part")
+    if part is not None:   # just a part: [start, end] in seconds, of one video
+        try:
+            part = [round(max(0.0, float(part[0])), 2), round(float(part[1]), 2)]
+        except (TypeError, ValueError, IndexError):
+            part = [0, 0]
+        if part[1] - part[0] < 0.5:
+            return JSONResponse({"error": "The end has to come after the start."}, 400)
+        links = links[:1]
+    return {"added": saver.add(links, body.get("quality"), part), "links": links}
+
+
+@router.post("/preview")
+def preview(body: dict):
+    links = saver.find_links(body.get("text", ""))
+    if not links:
+        return JSONResponse({"error": "No link found. Paste the video's link first."}, 400)
+    r = saver.preview(links[0])
+    return JSONResponse(r, 400) if r.get("error") else r
+
+
+@router.get("/preview/{pid}/video")
+def preview_video(pid: str, request: Request):
+    """The preview's small copy, streamed from the site as the player asks for it (it jumps around by byte ranges)."""
+    try:
+        r = saver.preview_open(pid, request.headers.get("range"))
+    except Exception:
+        return Response(status_code=502)
+    if r is None:
+        return Response(status_code=404)
+    headers = {k: r.headers[k] for k in ("Content-Length", "Content-Range") if r.headers.get(k)}
+    headers["Accept-Ranges"] = "bytes"
+
+    def body():
+        try:
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            r.close()
+    return StreamingResponse(body(), status_code=r.status, headers=headers,
+                             media_type=r.headers.get("Content-Type") or "video/mp4")
 
 
 @router.post("/links")
