@@ -52,6 +52,15 @@ def preview(body: dict):
     return JSONResponse(r, 400) if r.get("error") else r
 
 
+@router.post("/partsize")
+def part_size(body: dict):
+    """How big a part will be, before it's saved (the part picker shows it)."""
+    try:
+        return saver.part_size(body.get("pid"), body.get("quality"), body.get("start"), body.get("end"))
+    except Exception:
+        return {"size": 0, "exact": False}
+
+
 @router.get("/preview/{pid}/video")
 def preview_video(pid: str, request: Request):
     """The preview's small copy, streamed from the site as the player asks for it (it jumps around by byte ranges)."""

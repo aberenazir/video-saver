@@ -162,7 +162,7 @@ dialog h3{margin:0 0 14px}
     <div class="pinfo" id="pInfo"></div>
   </div>
   <div class="msg" id="pMsg"></div>
-  <div class="pfoot"><select id="pQuality" title="Quality"></select>
+  <div class="pfoot"><select id="pQuality" title="Quality" onchange="partChanged()"></select>
     <button class="btn" onclick="partDlg.close()">Cancel</button>
     <button class="btn primary" id="pSave" onclick="savePart()" disabled>Save this part</button></div>
 </dialog>
@@ -179,7 +179,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const native = () => window.pywebview && window.pywebview.api;
 function fmtDur(s){ if(!s) return ''; s=Math.round(s); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=s%60;
   return (h? h+':'+String(m).padStart(2,'0') : m)+':'+String(x).padStart(2,'0'); }
-function fmtSize(b){ return b>1e9 ? (b/1e9).toFixed(1)+' GB' : b>1e6 ? Math.round(b/1e6)+' MB' : b ? Math.round(b/1e3)+' KB' : ''; }
+function fmtSize(b){ return b>=1e9 ? (b/1e9).toFixed(2)+' GB' : b>=99.95e6 ? Math.round(b/1e6)+' MB' : b>=1e6 ? (b/1e6).toFixed(1)+' MB' : b ? Math.round(b/1e3)+' KB' : ''; }
 function fmtDate(t){ const d=new Date(t*1000), now=new Date();
   return d.toDateString()===now.toDateString() ? 'Today '+d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : d.toLocaleDateString([], {day:'numeric',month:'short',year: d.getFullYear()===now.getFullYear()?undefined:'numeric'}); }
 function shortPath(p){ return (p||'').replace(/\\/g,'/').replace(/^([A-Za-z]:)?\/Users\/[^/]+/i, '~').replace('~/Downloads','Downloads').replace('~/Desktop','Desktop').replace('~/Documents','Documents').replace('~/Movies','Movies').split('/').join(' › '); }
@@ -404,9 +404,26 @@ function partChanged(){
   else if(pDur && a >= pDur) err = `The video is only ${fmtT(pDur)} long.`;
   else if(pDur && b > pDur + 0.5) err = `The video ends at ${fmtT(pDur)}.`;
   $('pInfo').innerHTML = err ? `<span style="color:var(--bad)">${esc(err)}</span>`
-    : `The part is <b style="color:var(--ink)">${fmtT(b-a)}</b> long${pDur ? ' (the whole video is '+fmtT(pDur)+')' : ''}. Only this part is downloaded and saved, in the quality you pick.`;
+    : `The part is <b style="color:var(--ink)">${fmtT(b-a)}</b> long${pDur ? ' (the whole video is '+fmtT(pDur)+')' : ''}<span id="pSize"></span>. Only this part is downloaded and saved, in the quality you pick.`;
   $('pSave').disabled = !!err || !P;
   drawBar();
+  partSize(err ? null : [a, Math.min(b, pDur || b)]);
+}
+// how big the part will be: measured from the site (exact for YouTube), shortly after you stop typing
+let pSizeTimer = null, pSizeKey = '', pSizeVal = '';
+function partSize(t){
+  clearTimeout(pSizeTimer);
+  if(!t || !P || !P.pid){ pSizeKey = ''; return; }
+  const key = [P.pid, $('pQuality').value, t[0], t[1]].join('|');
+  if(key === pSizeKey){ if($('pSize')) $('pSize').innerHTML = pSizeVal; return; }
+  pSizeKey = key; pSizeVal = ' · <span style="color:var(--muted)">measuring the size…</span>'; $('pSize').innerHTML = pSizeVal;
+  pSizeTimer = setTimeout(async () => {
+    let r = null;
+    try { r = await post('/api/partsize', {pid: P.pid, quality: $('pQuality').value, start: t[0], end: t[1]}); } catch(e){}
+    if(key !== pSizeKey) return;   // the times or quality changed meanwhile
+    pSizeVal = r && r.size ? ` · <b style="color:var(--ink)">${r.exact ? '' : 'about '}${fmtSize(r.size)}</b>` : '';
+    if($('pSize')) $('pSize').innerHTML = pSizeVal;
+  }, 600);
 }
 function drawBar(){
   const d = pDur || (isFinite(pv.duration) ? pv.duration : 0), [a, b] = partTimes();

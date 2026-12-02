@@ -832,7 +832,9 @@ def _friendly_error(e, job, browser):
 
 
 def nice_size(b):
-    return f"{b / 1e9:.1f} GB" if b >= 1e9 else f"{round(b / 1e6)} MB" if b >= 1e6 else f"{round(b / 1e3)} KB" if b else ""
+    """Specific: 1.23 GB, 171 MB, 25.9 MB, 840 KB."""
+    return (f"{b / 1e9:.2f} GB" if b >= 1e9 else f"{round(b / 1e6)} MB" if b >= 99.95e6 else
+            f"{b / 1e6:.1f} MB" if b >= 1e6 else f"{round(b / 1e3)} KB" if b else "")
 
 
 def _count_size(job, info, d):
@@ -885,6 +887,15 @@ def _run(job):
     finally:
         _PROCS.pop(job["_tid"], None)
         job["_done"].set()
+
+
+def _format_opts(quality):
+    """Which version of a video is saved (see the notes in _work)."""
+    label, height = QUALITIES[quality]
+    if not height:
+        return {"format": "ba/b"}
+    return {"format": "bv*+ba/b", "merge_output_format": "mp4",
+            "format_sort": (["res", "fps"] if quality == "best" else [f"res:{height}", "fps"]) + [FAST_SORT, "proto", "br"]}
 
 
 def _work(job):
@@ -961,11 +972,9 @@ def _work(job):
             # (H.264 avoids a lossy conversion), then a plain file over a stream of pieces ("proto": YouTube's
             # https/DASH copy says its exact size, its HLS twin doesn't, so the "45 MB of 120 MB" total would jump
             # around), then the highest bitrate.
-            opts.update(format="bv*+ba/b", merge_output_format="mp4",
-                        format_sort=(["res", "fps"] if job["quality"] == "best" else [f"res:{height}", "fps"])
-                        + [FAST_SORT, "proto", "br"])
+            opts.update(_format_opts(job["quality"]))
         else:
-            opts.update(format="ba/b", postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+            opts.update(_format_opts(job["quality"]), postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
                                                          "preferredquality": "192"}])
         if s["browser"]:
             prof = login_profile(s["browser"], job["site"])
@@ -977,11 +986,9 @@ def _work(job):
             opts.update(download_ranges=yt_dlp.utils.download_range_func(None, [tuple(part)]),
                         force_keyframes_at_cuts=False)
             if job["site"] == "YouTube":
-                # the picture from YouTube's streamed (HLS) version: it comes in small pieces, so only the pieces of
-                # the part are fetched, 6 at a time (see _fast_part); the sound from a plain file (small anyway)
-                hls = "[protocol*=m3u8]"
-                opts["format"] = (f"bv*{hls}+ba[protocol^=http]/bv*{hls}+ba/b{hls}/bv*+ba/b" if height
-                                  else "ba[protocol^=http]/ba/b")
+                # only the part's bytes are fetched, 6 pieces at a time: from a plain MP4 when it's as sharp and
+                # smooth (its exact size is known up front, see _dash_part), else from the streamed version
+                opts["format"] = _yt_part_format(height)
             os.makedirs(os.path.join(PARTIAL, job["id"]), exist_ok=True)
             threading.Thread(target=_watch_part, args=(job,), daemon=True).start()
         pending = job.get("pending") or []
@@ -1330,8 +1337,6 @@ def _fast_part(fd, tmpfilename, info, job):
         raise RuntimeError("the part is outside the video")
     t0, t1 = want[0][0], want[-1][0] + want[-1][1]
     span = sum(p[1] for p in want)
-    # the size the site's bitrates promise for the part (shown until the first pieces are in)
-    planned = sum((f.get("tbr") or 0) * 125 for f in fmts) * span
     sound, sound_run = os.path.join(folder, "sound.m4a"), None
     if a:   # the sound for the same stretch, fetched at the same time as the pieces
         hdr = "".join(f"{k}: {val}\r\n" for k, val in (a.get("http_headers") or {}).items())
@@ -1352,21 +1357,24 @@ def _fast_part(fd, tmpfilename, info, job):
                 return
             prog["last"] = now
             got = prog["bytes"]
-            if prog["sizes"]:   # bytes per second of the pieces done so far × the length of the whole part
-                guess = sum(b for b, _ in prog["sizes"]) / max(0.1, sum(d for _, d in prog["sizes"])) * span
-            else:
-                guess = planned or got * 2
-            guess = max(guess, got)
+            # these pieces carry no size: bytes per second of the pieces done so far × the length of the whole part
+            guess = max(got, sum(b for b, _ in prog["sizes"]) / max(0.1, sum(d for _, d in prog["sizes"])) * span
+                        ) if prog["sizes"] else 0
             speed = prog["new"] / max(0.5, now - began)   # only what came in now (not pieces kept from before a Pause)
+            took = now - began
+        rate = f" · {speed / 1e6:.1f} MB/s" if took >= 1.5 and speed > 1000 else ""
+        if not guess:   # no piece finished yet: no number that would only be wrong
+            job.update(size=0, got=got, size_exact=False, progress=3)
+            job["detail"] = f"{label} · {nice_size(got) or '0 KB'} so far{rate}"
+            return
         old = job.get("size") or 0
         if not old or abs(guess - old) > old * 0.1 or got > old:   # a guess only moves when it's >10% off
             job["size"] = int(guess)
         job["size_exact"] = False
         job["got"] = min(got, job["size"])
-        job["progress"] = min(95, 3 + round(92 * got / job["size"])) if job["size"] else 3
-        left = f" · {int((job['size'] - got) / speed)} s left" if speed > 1000 else ""
-        job["detail"] = (f"{label} · {nice_size(got) or '0 MB'} of about {nice_size(job['size'])}"
-                         + (f" · {speed / 1e6:.1f} MB/s" if speed > 1000 else "") + left)
+        job["progress"] = min(95, 3 + round(92 * got / job["size"]))
+        left = f" · {int((job['size'] - got) / speed)} s left" if rate and got < job["size"] else ""
+        job["detail"] = f"{label} · {nice_size(got) or '0 KB'} of about {nice_size(job['size'])}{rate}{left}"
 
     def fetch(item):
         k, url = item
@@ -1446,11 +1454,270 @@ def _fast_part(fd, tmpfilename, info, job):
     return 0
 
 
+# ---- YouTube parts with an exact size: the plain MP4 / M4A files
+# A plain YouTube file starts with its index (sidx): where every few seconds of it sit in the file. Reading it (a few
+# KB) gives the exact bytes the part needs, so the size is known before anything is fetched and never changes. Only
+# those bytes are fetched, in 1 MB pieces, 6 at a time; then each file is put together (its header + the part's bytes)
+# and ffmpeg cuts the exact part out (a copy, no re-encoding). The streamed (HLS) route above is only used when the
+# plain file isn't as sharp or smooth; its pieces carry no size, so it can only estimate.
+_SELECTOR = []   # one YoutubeDL just for picking formats (it doesn't download anything)
+
+
+def _yt_part_format(height):
+    """The "format" for a YouTube part: the version the quality rules pick, taken from a plain MP4 / M4A when one is as
+    sharp and smooth (exact size), else from the streamed (HLS) version, else as picked."""
+    def short(f):
+        f = (f.get("requested_formats") or [f])[0]
+        w, h = f.get("width") or 0, f.get("height") or 0
+        return min(w, h) if w and h else (w or h)
+
+    def fps(f):
+        return (f.get("requested_formats") or [f])[0].get("fps") or 0
+
+    def first(ctx, spec):
+        try:
+            if not _SELECTOR:
+                _SELECTOR.append(yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": _Log()}))
+            return next(iter(_SELECTOR[0].build_format_selector(spec)(dict(ctx))), None)
+        except Exception:
+            return None
+
+    def pick(ctx):
+        if not height:
+            f = first(ctx, "ba[protocol^=http][ext=m4a]/ba[protocol^=http]/ba/b")
+        else:
+            f = best = first(ctx, "bv*+ba/b")
+            if best:
+                for spec in ("bv*[protocol^=http][ext=mp4]+ba[protocol^=http][ext=m4a]",
+                             "bv*[protocol*=m3u8]+ba[protocol^=http]/b[protocol*=m3u8]"):
+                    alt = first(ctx, spec)
+                    if alt and short(alt) >= short(best) and fps(alt) >= fps(best) - 1:
+                        f = alt
+                        break
+        if f:
+            yield f
+    return pick
+
+
+def _mp4_index(ydl, f):
+    """(bytes before the index = the file's header, [(start s, length s, first byte, size)]) of a plain MP4 / M4A,
+    or None when it has no simple index."""
+    import struct
+    from yt_dlp.networking import Request
+
+    def read(a, b):
+        return ydl.urlopen(Request(f["url"], headers={**(f.get("http_headers") or {}),
+                                                      "Range": f"bytes={a}-{b}"})).read()
+
+    head, at, header = read(0, 65535), 0, None
+    while at + 8 <= len(head):
+        size, typ = struct.unpack(">I4s", head[at:at + 8])
+        hdr = 8
+        if size == 1:
+            size, hdr = struct.unpack(">Q", head[at + 8:at + 16])[0], 16
+        if size < 8:
+            return None
+        if typ == b"sidx":
+            if at + size > len(head):   # a very long video: its index goes past the first 64 KB
+                head += read(len(head), at + size - 1)
+            b = head[at + hdr:at + size]
+            scale = struct.unpack(">I", b[8:12])[0]
+            if b[0] == 0:
+                first_t, first_byte = struct.unpack(">II", b[12:20])
+                p = 20
+            else:
+                first_t, first_byte = struct.unpack(">QQ", b[12:28])
+                p = 28
+            count = struct.unpack(">H", b[p + 2:p + 4])[0]
+            p += 4
+            refs, pos, t = [], at + size + first_byte, first_t / scale
+            for _ in range(count):
+                rsize, dur, _sap = struct.unpack(">III", b[p:p + 12])
+                p += 12
+                if rsize & 0x80000000:   # an index of indexes: YouTube doesn't use them
+                    return None
+                refs.append((t, dur / scale, pos, rsize))
+                pos += rsize
+                t += dur / scale
+            return (header or at), refs
+        if typ in (b"moof", b"mdat"):
+            return None
+        if typ == b"moov":
+            header = at + size
+        at += size
+    return None
+
+
+def _dash_plan(ydl, info, s, e):
+    """For each file of a YouTube part (picture, sound): its header and the stretch of it that covers [s, e], with the
+    exact bytes. None when a file isn't a plain MP4 / M4A with an index."""
+    from concurrent.futures import ThreadPoolExecutor
+    fmts = info.get("requested_formats") or [info]
+    if not all((f.get("protocol") or "").startswith("http") and f.get("ext") in ("mp4", "m4a") and f.get("url")
+               for f in fmts):
+        return None
+    with ThreadPoolExecutor(len(fmts)) as pool:
+        idx = list(pool.map(lambda f: _mp4_index(ydl, f), fmts))
+    plan = []
+    for f, ix in zip(fmts, idx):
+        if not ix:
+            return None
+        header, refs = ix
+        want = [r for r in refs if r[0] < e and r[0] + r[1] > s]
+        if not want:
+            return None
+        lo, hi = want[0][2], want[-1][2] + want[-1][3] - 1
+        plan.append({"f": f, "header": header, "lo": lo, "hi": hi, "t0": want[0][0],
+                     "size": header + hi - lo + 1, "video": (f.get("vcodec") or "none") != "none"})
+    return plan
+
+
+def _dash_part(fd, tmpfilename, info, job):
+    from concurrent.futures import ThreadPoolExecutor
+    from yt_dlp.networking import Request
+    s, e = float(info["section_start"]), float(info["section_end"])
+    ydl = fd.ydl
+    plan = _dash_plan(ydl, info, s, e)
+    if not plan:
+        return None
+    total = sum(p["size"] for p in plan)
+    folder = os.path.join(PARTIAL, job["id"], "ranges")   # kept on Pause: Resume skips the pieces already here
+    os.makedirs(folder, exist_ok=True)
+    pieces = []   # (file, first byte, last byte, piece file): each has an exact size, so a half one is fetched again
+    for k, p in enumerate(plan):
+        fid = re.sub(r"[^\w-]", "_", str(p["f"].get("format_id") or k))
+        pieces.append((k, 0, p["header"] - 1, os.path.join(folder, f"{fid}_head.bin")))
+        a = p["lo"]
+        while a <= p["hi"]:
+            b = min(p["hi"], a + (1 << 20) - 1)
+            pieces.append((k, a, b, os.path.join(folder, f"{fid}_{a}.bin")))
+            a = b + 1
+    lock = threading.Lock()
+    prog = {"got": 0, "new": 0, "last": 0.0}
+    began = time.time()
+    label = f"Saving your part ({_clock(s)}–{_clock(e + 0.999)})"
+    job.update(size=total, size_exact=True, got=0, progress=3, detail=f"{label} · {nice_size(total)} to download")
+
+    def show(force=False):
+        with lock:
+            now = time.time()
+            if not force and now - prog["last"] < 0.5:
+                return
+            prog["last"] = now
+            got, new = prog["got"], prog["new"]
+        took = now - began
+        speed = new / max(0.5, took)   # only what came in now (not pieces kept from before a Pause)
+        rate = f" · {speed / 1e6:.1f} MB/s" if took >= 1.5 and speed > 1000 else ""   # a fair reading takes a moment
+        left = f" · {int((total - got) / speed)} s left" if rate and got < total else ""
+        job.update(size=total, size_exact=True, got=got, progress=min(95, 3 + round(92 * got / total)),
+                   detail=f"{label} · {nice_size(got) or '0 KB'} of {nice_size(total)}{rate}{left}")
+
+    def fetch(piece):
+        k, a, b, out = piece
+        if job["_cancel"]:
+            raise Cancelled()
+        need = b - a + 1
+        if os.path.exists(out) and os.path.getsize(out) == need:   # came in before a Pause
+            with lock:
+                prog["got"] += need
+            return
+        f = plan[k]["f"]
+        for attempt in range(4):
+            n = 0
+            try:
+                req = Request(f["url"], headers={**(f.get("http_headers") or {}), "Range": f"bytes={a}-{b}"})
+                with ydl.urlopen(req) as r, open(out + ".tmp", "wb") as w:
+                    while n < need:
+                        if job["_cancel"]:
+                            raise Cancelled()
+                        chunk = r.read(min(65536, need - n))
+                        if not chunk:
+                            break
+                        w.write(chunk)
+                        n += len(chunk)
+                        with lock:
+                            prog["got"] += len(chunk)
+                            prog["new"] += len(chunk)
+                        show()
+                if n != need:
+                    raise RuntimeError(f"got {n} of {need} bytes")
+                os.replace(out + ".tmp", out)
+                return
+            except Cancelled:
+                raise
+            except Exception:
+                with lock:
+                    prog["got"] -= n
+                    prog["new"] -= n
+                if attempt == 3:
+                    raise
+                time.sleep(1 + attempt)
+
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(fetch, pieces))
+    show(force=True)
+    job.update(detail="Putting your part together…", progress=96)
+    files = []
+    for k, p in enumerate(plan):
+        path = os.path.join(folder, f"file{k}.mp4")
+        with open(path, "wb") as w:
+            for pk, a, b, out in pieces:
+                if pk == k:
+                    with open(out, "rb") as r:
+                        shutil.copyfileobj(r, w, 1 << 20)
+        files.append(path)
+    # each file from its own start (it begins at its first piece): the picture from the keyframe before the start,
+    # with the marker that makes players begin exactly on the second you picked; both end at the end
+    cmd = []
+    for p, path in zip(plan, files):
+        cmd += ["-ss", f"{max(0.0, s - p['t0']):.3f}", "-to", f"{e - p['t0']:.3f}", "-i", path]
+    if any(p["video"] for p in plan):
+        for k, p in enumerate(plan):
+            cmd += ["-map", f"{k}:v:0" if p["video"] else f"{k}:a:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", "-f", "mp4"]
+    else:   # only sound (MP3): decoded and cut on the exact sample, like the other sound-only parts (see _part_args)
+        cmd += ["-map", "0:a:0", "-c:a", "flac", "-f", "matroska"]
+    _ff_wait(job, _ff(job, cmd + [tmpfilename], "cutting the part"))
+    if not os.path.exists(tmpfilename) or os.path.getsize(tmpfilename) < 1000:
+        raise RuntimeError("cutting the part made no file")
+    shutil.rmtree(folder, ignore_errors=True)
+    return 0
+
+
+def part_size(pid, quality, start, end):
+    """The size of a part before saving it (for the part picker): {"size": bytes, "exact": True} for YouTube's plain
+    files, else the site's bitrate × the length as "about" (exact False), or size 0 when there's nothing to go on."""
+    import copy
+    p = PREVIEWS.get(pid)
+    if not p or not p.get("info"):
+        return {"size": 0, "exact": False}
+    p["t"] = time.time()
+    start, end = float(start), float(end)
+    label, height = QUALITIES.get(quality) or QUALITIES["best"]
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20, "logger": _Log(),
+         "js_runtimes": JS_RUNTIMES}
+    o.update(_format_opts(quality))
+    if p["site"] == "YouTube":
+        o["format"] = _yt_part_format(height)
+    if p.get("cookies"):
+        o["cookiesfrombrowser"] = p["cookies"]
+    with yt_dlp.YoutubeDL(o) as ydl:
+        info = ydl.process_ie_result(copy.deepcopy(p["info"]), download=False)
+        plan = _dash_plan(ydl, info, start, end) if p["site"] == "YouTube" else None
+    if plan:
+        return {"size": sum(x["size"] for x in plan), "exact": True}
+    length = max(0.0, min(end, info.get("duration") or end) - start)
+    rate = sum((f.get("tbr") or 0) * 125 for f in (info.get("requested_formats") or [info]))
+    return {"size": int(rate * length), "exact": False}
+
+
 def _call_downloader(self, tmpfilename, info_dict):
     job = _my_job() if info_dict.get("section_end") is not None else None
     if job is not None and job["site"] == "YouTube" and os.environ.get("SAVER_NO_FAST_PART") != "1":
         try:
-            r = _fast_part(self, tmpfilename, info_dict, job)
+            r = _dash_part(self, tmpfilename, info_dict, job)
+            if r is None:
+                r = _fast_part(self, tmpfilename, info_dict, job)
             if r is not None:
                 return r
         except Cancelled:
@@ -1512,7 +1779,8 @@ def preview(url):
             if old:
                 old["ydl"].close()
         PREVIEWS[pid] = {"ydl": ydl, "url": info.get("url") if playable else "", "t": time.time(),
-                         "headers": dict(info.get("http_headers") or {})}
+                         "headers": dict(info.get("http_headers") or {}), "info": info,
+                         "site": site_of(url, info.get("extractor_key", "")), "cookies": opts.get("cookiesfrombrowser")}
     return {"pid": pid, "url": info.get("webpage_url") or url, "title": _better_title(info) or info.get("id", ""),
             "duration": info.get("duration") or 0, "thumbnail": info.get("thumbnail") or "",
             "site": site_of(url, info.get("extractor_key", "")), "preview": bool(playable),
