@@ -970,11 +970,18 @@ def _work(job):
         if s["browser"]:
             prof = login_profile(s["browser"], job["site"])
             opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
+        usual_format = opts["format"]
         if part and not job.get("whole"):
             # only that stretch is fetched: ffmpeg reads the site's file from the start time (the site sends just
             # those bytes) and stops at the end time, copying the picture as it is (see the "just a part" section)
             opts.update(download_ranges=yt_dlp.utils.download_range_func(None, [tuple(part)]),
                         force_keyframes_at_cuts=False)
+            if job["site"] == "YouTube":
+                # the picture from YouTube's streamed (HLS) version: it comes in small pieces, so only the pieces of
+                # the part are fetched, 6 at a time (see _fast_part); the sound from a plain file (small anyway)
+                hls = "[protocol*=m3u8]"
+                opts["format"] = (f"bv*{hls}+ba[protocol^=http]/bv*{hls}+ba/b{hls}/bv*+ba/b" if height
+                                  else "ba[protocol^=http]/ba/b")
             os.makedirs(os.path.join(PARTIAL, job["id"]), exist_ok=True)
             threading.Thread(target=_watch_part, args=(job,), daemon=True).start()
         pending = job.get("pending") or []
@@ -1010,6 +1017,7 @@ def _work(job):
                     # the site wouldn't send just the part (or stalled): get the whole video, then cut the part here
                     for k in ("download_ranges", "force_keyframes_at_cuts"):
                         opts.pop(k, None)
+                    opts["format"] = usual_format   # the whole video: a plain file, not the streamed pieces
                     done_paths.clear()
                     log.errors.clear()
                     job.update(whole=True, progress=3, size=0, got=0, detail="Getting the whole video to cut your part from it…")
@@ -1246,6 +1254,216 @@ def _cut_local(job, path):
     if out != path and os.path.exists(path):
         os.remove(path)
     return out
+
+
+# ---- YouTube parts: the part's pieces fetched 6 at a time
+# For a part, yt-dlp hands the site's stream to ffmpeg, which fetches its small pieces one after another and says
+# nothing until it's done (the card sat at 0% for a long time). For YouTube the picture is taken from its streamed
+# (HLS) version, so here only the pieces that cover the part are fetched, 6 at a time, with live MB, speed and time
+# left; the sound (a plain file: small anyway) comes at the same time. Then ffmpeg joins them on this computer and
+# cuts the exact part out (both copies, no re-encoding). Any problem: ffmpeg's own way, as before.
+from yt_dlp.downloader.external import FFmpegFD as _FFmpegFD   # noqa: E402
+_ffmpeg_call = _FFmpegFD._call_downloader
+
+
+def _my_job():
+    """The save this thread is working on (yt-dlp runs the download in the save's own thread)."""
+    me = threading.get_ident()
+    return next((j for j in list(JOBS.values()) if j.get("_tid") == me and j["status"] == "working"), None)
+
+
+def _hls_pieces(ydl, fmt):
+    """[(start s, length s, url)] of a stream's playlist, and its first "init" piece's url (or None)."""
+    import urllib.parse
+    from yt_dlp.networking import Request
+    text = ydl.urlopen(Request(fmt["url"], headers=fmt.get("http_headers") or {})).read().decode("utf-8", "replace")
+    if "#EXT-X-BYTERANGE" in text or ("#EXT-X-KEY" in text and "METHOD=NONE" not in text):
+        raise RuntimeError("byte ranges / locked pieces: not handled here")
+    pieces, t, dur, init = [], 0.0, None, None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXT-X-MAP:"):
+            m = re.search(r'URI="([^"]+)"', line)
+            init = urllib.parse.urljoin(fmt["url"], m.group(1)) if m else None
+        elif line.startswith("#EXTINF:"):
+            dur = float(line[8:].split(",")[0])
+        elif line and not line.startswith("#") and dur is not None:
+            pieces.append((t, dur, urllib.parse.urljoin(fmt["url"], line)))
+            t += dur
+            dur = None
+    if not pieces:
+        raise RuntimeError("no pieces in the playlist")
+    return pieces, init
+
+
+def _ff(job, args, what):
+    """Runs ffmpeg (Pause / Stop close it at once); an error says what failed."""
+    proc = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-y"] + args,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, **_NOWIN)
+    _PROCS.setdefault(threading.get_ident(), set()).add(proc)
+    return proc, what
+
+
+def _ff_wait(job, run):
+    proc, what = run
+    err = proc.communicate()[1] or ""
+    if job["_cancel"]:
+        raise Cancelled()
+    if proc.returncode != 0:
+        raise RuntimeError(f"{what} failed: {err.strip()[-200:]}")
+
+
+def _fast_part(fd, tmpfilename, info, job):
+    from concurrent.futures import ThreadPoolExecutor
+    from yt_dlp.networking import Request
+    s, e = float(info["section_start"]), float(info["section_end"])
+    fmts = info.get("requested_formats") or [info]
+    v, a = fmts[0], (fmts[1] if len(fmts) > 1 else None)
+    if "m3u8" not in (v.get("protocol") or "") or (a and "m3u8" in (a.get("protocol") or "")):
+        return None   # not a streamed picture with a plain sound: ffmpeg's own way
+    ydl = fd.ydl
+    folder = os.path.join(PARTIAL, job["id"], "pieces")   # kept on Pause: Resume skips the pieces already here
+    os.makedirs(folder, exist_ok=True)
+    pieces, init = _hls_pieces(ydl, v)
+    want = [p for p in pieces if p[0] < e and p[0] + p[1] > s]
+    if not want:
+        raise RuntimeError("the part is outside the video")
+    t0, t1 = want[0][0], want[-1][0] + want[-1][1]
+    span = sum(p[1] for p in want)
+    # the size the site's bitrates promise for the part (shown until the first pieces are in)
+    planned = sum((f.get("tbr") or 0) * 125 for f in fmts) * span
+    sound, sound_run = os.path.join(folder, "sound.m4a"), None
+    if a:   # the sound for the same stretch, fetched at the same time as the pieces
+        hdr = "".join(f"{k}: {val}\r\n" for k, val in (a.get("http_headers") or {}).items())
+        sound_run = _ff(job, ["-rw_timeout", "30000000", "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}"]
+                        + (["-headers", hdr] if hdr else []) + ["-i", a["url"], "-vn", "-c", "copy", sound],
+                        "the part's sound")
+    ext = ".m4s" if init else ".ts"
+    headers = v.get("http_headers") or {}
+    lock = threading.Lock()
+    prog = {"bytes": 0, "sizes": [], "last": 0.0, "new": 0}
+    began = time.time()
+    label = f"Saving your part ({_clock(s)}–{_clock(e + 0.999)})"
+
+    def show(force=False):
+        with lock:
+            now = time.time()
+            if not force and now - prog["last"] < 0.5:
+                return
+            prog["last"] = now
+            got = prog["bytes"]
+            if prog["sizes"]:   # bytes per second of the pieces done so far × the length of the whole part
+                guess = sum(b for b, _ in prog["sizes"]) / max(0.1, sum(d for _, d in prog["sizes"])) * span
+            else:
+                guess = planned or got * 2
+            guess = max(guess, got)
+            speed = prog["new"] / max(0.5, now - began)   # only what came in now (not pieces kept from before a Pause)
+        old = job.get("size") or 0
+        if not old or abs(guess - old) > old * 0.1 or got > old:   # a guess only moves when it's >10% off
+            job["size"] = int(guess)
+        job["size_exact"] = False
+        job["got"] = min(got, job["size"])
+        job["progress"] = min(95, 3 + round(92 * got / job["size"])) if job["size"] else 3
+        left = f" · {int((job['size'] - got) / speed)} s left" if speed > 1000 else ""
+        job["detail"] = (f"{label} · {nice_size(got) or '0 MB'} of about {nice_size(job['size'])}"
+                         + (f" · {speed / 1e6:.1f} MB/s" if speed > 1000 else "") + left)
+
+    def fetch(item):
+        k, url = item
+        if job["_cancel"]:
+            raise Cancelled()
+        out = os.path.join(folder, f"p{k:05d}{ext}" if k >= 0 else "init.mp4")
+        if os.path.exists(out) and os.path.getsize(out) > 0:   # came in before a Pause
+            n = os.path.getsize(out)
+            with lock:
+                prog["bytes"] += n
+        else:
+            for attempt in range(4):
+                n = 0
+                try:
+                    with ydl.urlopen(Request(url, headers=headers)) as r, open(out + ".tmp", "wb") as f:
+                        while True:
+                            if job["_cancel"]:
+                                raise Cancelled()
+                            chunk = r.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            n += len(chunk)
+                            with lock:
+                                prog["bytes"] += len(chunk)
+                                prog["new"] += len(chunk)
+                            show()
+                    os.replace(out + ".tmp", out)
+                    break
+                except Cancelled:
+                    raise
+                except Exception:
+                    with lock:
+                        prog["bytes"] -= n
+                        prog["new"] -= n
+                    if attempt == 3:
+                        raise
+                    time.sleep(1 + attempt)
+        if k >= 0:
+            with lock:
+                prog["sizes"].append((n, want[k][1]))
+        show(force=True)
+
+    show(force=True)
+    items = ([(-1, init)] if init else []) + [(k, p[2]) for k, p in enumerate(want)]
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(fetch, items))
+    playlist = os.path.join(folder, "part.m3u8")
+    with open(playlist, "w") as f:
+        f.write("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:0\n")
+        f.write(f"#EXT-X-TARGETDURATION:{int(max(p[1] for p in want)) + 1}\n")
+        if init:
+            f.write('#EXT-X-MAP:URI="init.mp4"\n')
+        for k, p in enumerate(want):
+            f.write(f"#EXTINF:{p[1]:.6f},\np{k:05d}{ext}\n")
+        f.write("#EXT-X-ENDLIST\n")
+    job.update(detail="Putting your part together…", progress=96)
+    # 1) the pieces and their sound into one file (a copy; the picture starts at the first piece = time 0).
+    #    Joined first: cutting the pieces directly made the picture start 1.5 s late.
+    joined = os.path.join(folder, "joined.mp4")
+    cmd = ["-allowed_extensions", "ALL", "-i", playlist]
+    if sound_run:
+        _ff_wait(job, sound_run)
+        if not os.path.exists(sound):
+            raise RuntimeError("the part's sound didn't come in")
+        cmd += ["-i", sound, "-map", "0:v:0", "-map", "1:a:0"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    _ff_wait(job, _ff(job, cmd + ["-c", "copy", joined], "joining the pieces"))
+    # 2) the exact part out of it (a copy: it keeps the lead-in from the keyframe before the start, with the marker
+    #    that makes players begin exactly on the second you picked)
+    _ff_wait(job, _ff(job, ["-ss", f"{s - t0:.3f}", "-to", f"{e - t0:.3f}", "-i", joined, "-map", "0", "-c", "copy",
+                            "-movflags", "+faststart", "-f", "mp4", tmpfilename], "cutting the part"))
+    if not os.path.exists(tmpfilename) or os.path.getsize(tmpfilename) < 1000:
+        raise RuntimeError("cutting the part made no file")
+    shutil.rmtree(folder, ignore_errors=True)
+    return 0
+
+
+def _call_downloader(self, tmpfilename, info_dict):
+    job = _my_job() if info_dict.get("section_end") is not None else None
+    if job is not None and job["site"] == "YouTube" and os.environ.get("SAVER_NO_FAST_PART") != "1":
+        try:
+            r = _fast_part(self, tmpfilename, info_dict, job)
+            if r is not None:
+                return r
+        except Cancelled:
+            raise
+        except Exception as ex:
+            if job["_cancel"]:
+                raise Cancelled()
+            logging.warning("fast part failed, using ffmpeg's own way: %s", ex)
+            job.update(size=0, got=0, size_exact=None, progress=3, detail="Saving your part…")
+    return _ffmpeg_call(self, tmpfilename, info_dict)
+
+
+_FFmpegFD._call_downloader = _call_downloader
 
 
 # the preview you pick the part in: a small copy streamed from the site through this app (so logins and the site's
