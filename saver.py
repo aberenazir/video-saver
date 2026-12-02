@@ -485,7 +485,9 @@ class _UniqueName(yt_dlp.postprocessor.PostProcessor):
                             uploader=info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
                             duration=info.get("duration") or 0,
                             site=site_of(self.job["url"], info.get("extractor_key", "")))
-            self._downloader.params["external_downloader_args"] = {"ffmpeg_o": _part_args(self.job, info)}
+            self._downloader.params["external_downloader_args"] = {
+                "ffmpeg_i": ["-rw_timeout", "30000000"],   # a connection silent for 30 s fails instead of waiting forever
+                "ffmpeg_o": _part_args(self.job, info)}
         # the day it was posted (sites keep only that, not the day it was filmed): at the start of the name when
         # the setting is on, and kept in the saved list either way (so "Add dates" needs no lookup later)
         self.job["posted"] = _day_of(info)
@@ -993,9 +995,14 @@ def _work(job):
             try:
                 try:
                     info = download(opts)
-                    if part and not job.get("whole") and not done_paths and not job.get("already") \
-                            and not job["_cancel"]:
-                        raise RuntimeError(log.errors[-1] if log.errors else "The part couldn't be cut from the site")
+                    if part and not job.get("whole") and not job.get("already") and not job["_cancel"]:
+                        if not done_paths:
+                            raise RuntimeError(log.errors[-1] if log.errors else "The part couldn't be cut from the site")
+                        if not _part_ok(job, done_paths[0]):   # cut too short / long: throw it away, use the whole video
+                            for p in done_paths:
+                                if os.path.exists(p):
+                                    os.remove(p)
+                            raise RuntimeError("The part from the site came out the wrong length")
                 except Cancelled:
                     raise
                 except Exception:
@@ -1047,6 +1054,8 @@ def _work(job):
             _save_queue()
             done_paths = [_cut_local(job, p) for p in dict.fromkeys(done_paths)]
             job["cut"] = True
+            if done_paths and not _part_ok(job, done_paths[0]):
+                raise RuntimeError("The part came out the wrong length. Try again, or save the whole video.")
         job.update(pending=list(dict.fromkeys(done_paths)), vids=vids)
         final = []
         for k, p in enumerate(dict.fromkeys(done_paths)):
@@ -1188,6 +1197,14 @@ def _watch_part(job):
         if "progress=end" in text:
             job["detail"] = "Finishing…"
             break
+
+
+def _part_ok(job, path):
+    """The saved part is as long as the part you picked (give or take 1.5 s)."""
+    start, end = job["part"]
+    want = min(end, job.get("duration") or end) - start
+    got = media_info(path)[3]
+    return not got or abs(got - want) <= 1.5
 
 
 def _cut_local(job, path):
