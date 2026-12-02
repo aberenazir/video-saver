@@ -972,10 +972,9 @@ def _work(job):
             opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
         if part and not job.get("whole"):
             # only that stretch is fetched: ffmpeg reads the site's file from the start time (the site sends just
-            # those bytes) and stops at the end time. The picture is made again from the exact first frame, so the
-            # part starts and ends on the second you picked (see _part_args for the quality)
+            # those bytes) and stops at the end time, copying the picture as it is (see the "just a part" section)
             opts.update(download_ranges=yt_dlp.utils.download_range_func(None, [tuple(part)]),
-                        force_keyframes_at_cuts=bool(height))
+                        force_keyframes_at_cuts=False)
             os.makedirs(os.path.join(PARTIAL, job["id"]), exist_ok=True)
             threading.Thread(target=_watch_part, args=(job,), daemon=True).start()
         pending = job.get("pending") or []
@@ -1126,8 +1125,10 @@ def _stopped(job):
 # ---------------------------------------------------------------- just a part of a video
 # You pick a start and an end (in the preview, or by typing the times) and only that stretch is saved: yt-dlp hands
 # the part to ffmpeg, which asks the site for the bytes from the start time on and stops at the end time, so a 30 s
-# piece of a 2-hour video takes seconds. The picture is encoded again (at a very high quality) so the part starts
-# exactly on the frame you picked instead of the nearest keyframe.
+# piece of a 2-hour video takes seconds. The picture is COPIED, not encoded again (much faster, the original
+# quality): a copy can only begin on a keyframe, so ffmpeg keeps the 1-2 s before your start too but writes an edit
+# list into the MP4 that hides them, so players open the part exactly on the second you picked. Encoding again
+# (_part_args(encode=True)) is only the fallback when a copy comes out wrong.
 def _clock(t, sep=":"):
     t = int(t)
     h, m, s = t // 3600, t % 3600 // 60, t % 60
@@ -1139,17 +1140,23 @@ def part_label(start, end):
     return f" ({_clock(start, '.')}-{_clock(end + 0.999, '.')})"
 
 
-def _part_args(job, info):
-    """ffmpeg's settings for the part: the picture made again at a quality you can't tell from the original (the Mac's
-    hardware encoder for 1440p / 4K, which is many times faster), H.264 + AAC so it plays everywhere, and how far it got
-    written to a file for _watch_part."""
+def _part_args(job, info, encode=False):
+    """ffmpeg's settings for the part. Normally the picture and sound are copied as they are (yt-dlp adds "-c copy"),
+    so this only adds +faststart and the progress file for _watch_part. encode=True (the fallback): the picture made
+    again at a quality you can't tell from the original (the Mac's hardware encoder for 1440p / 4K, which is many
+    times faster), H.264 + AAC so it plays everywhere, starting on the exact frame."""
     prog = ["-progress", os.path.join(PARTIAL, job["id"], "progress.txt")]
     if (info.get("vcodec") or "none") == "none" and not info.get("requested_formats"):
-        return prog   # only sound (MP3): cut as it is
-    h = min(info.get("width") or 0, info.get("height") or 0) or info.get("height") or 0
-    video = (["-c:v", "h264_videotoolbox", "-b:v", "45M" if h >= 2000 else "24M", "-pix_fmt", "yuv420p"]
-             if MAC and h >= 1400 else ["-c:v", "libx264", "-crf", "17", "-preset", "fast", "-pix_fmt", "yuv420p"])
-    out = video + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+        # only sound (MP3): a sound-only file (YouTube's .webm) can't hide the seconds before the start like an MP4
+        # can, so the sound is decoded and cut on the exact sample into a lossless FLAC (made into the MP3 next)
+        return ["-c:a", "flac", "-bsf:a", "null", "-f", "matroska"] + prog
+    if encode:
+        h = min(info.get("width") or 0, info.get("height") or 0) or info.get("height") or 0
+        video = (["-c:v", "h264_videotoolbox", "-b:v", "45M" if h >= 2000 else "24M", "-pix_fmt", "yuv420p"]
+                 if MAC and h >= 1400 else ["-c:v", "libx264", "-crf", "17", "-preset", "fast", "-pix_fmt", "yuv420p"])
+        out = video + ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
+    else:
+        out = ["-movflags", "+faststart"]
     if (info.get("ext") or "mp4") not in ("mp4", "m4v", "mov"):
         out += ["-f", "mp4"]
     return out + prog
@@ -1208,7 +1215,8 @@ def _part_ok(job, path):
 
 
 def _cut_local(job, path):
-    """Cuts the part out of a whole video saved under the part's name (when the site wouldn't send just the part)."""
+    """Cuts the part out of a whole video saved under the part's name (when the site wouldn't send just the part):
+    copied like the site route (seconds), or encoded again if the copy comes out the wrong length."""
     start, end = job["part"]
     vcodec, short, _, dur = media_info(path)
     job.update(detail="Cutting your part out…", progress=97)
@@ -1216,17 +1224,23 @@ def _cut_local(job, path):
     video = bool(vcodec)
     out = stem + (".mp4" if video else ext)
     tmp = stem + ".converting" + (".mp4" if video else ext)
-    codec = (_part_args(job, {"vcodec": vcodec, "width": short, "height": short, "ext": "mp4"})[:-2] if video
-             else ["-c:a", "copy"])
-    proc = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", path,
-                             "-t", f"{min(end, dur or end) - start:.3f}"] + codec + [tmp], **_NOWIN)
-    _PROCS.setdefault(threading.get_ident(), set()).add(proc)
-    rc = proc.wait()
-    if job["_cancel"]:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise Cancelled()
-    if rc != 0 or not os.path.exists(tmp):
+    length = min(end, dur or end) - start
+
+    def cut(codec):
+        proc = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{start:.3f}", "-i", path,
+                                 "-t", f"{length:.3f}"] + codec + [tmp], **_NOWIN)
+        _PROCS.setdefault(threading.get_ident(), set()).add(proc)
+        rc = proc.wait()
+        if job["_cancel"]:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise Cancelled()
+        return rc == 0 and os.path.exists(tmp)
+
+    ok = cut(["-c", "copy", "-movflags", "+faststart"] if video else ["-c:a", "copy"])
+    if video and not (ok and _part_ok(job, tmp)):
+        ok = cut(_part_args(job, {"vcodec": vcodec, "width": short, "height": short, "ext": "mp4"}, encode=True)[:-2])
+    if not ok:
         raise RuntimeError("Couldn't cut the part out of the video")
     os.replace(tmp, out)
     if out != path and os.path.exists(path):
