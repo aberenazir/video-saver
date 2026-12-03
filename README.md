@@ -25,6 +25,11 @@ it in the background, and every quality's size shows under the box and on the qu
 on a slow connection, Instagram ~2 s). Save and ✂ Just a part then start from what was read instead of reading the
 link again, so a save starts at once and the part picker opens in a moment. YouTube's player code (a few MB) is kept
 in `<data>/youtube-players`, so it's only downloaded again when YouTube changes it.
+Since 2.8 YouTube is read the quick way (3-6 s instead of 9-17 s on a slow line): without the streamed (HLS) versions
+(the plain files have the exact sizes), without the browser login first (read again with it when YouTube asks: age-
+limited, private, members only), and with a yt-dlp kept open between links (its connections stay open; opened ahead
+of time when the window comes forward). Every save starts this way, also drag-and-drop and "Save again". "Just a part"
+also reads everything (with the streamed versions, for its 4K parts) in the background while you pick the times.
 
 **✂ Just a part:** paste the link and press **✂ Just a part** (or ✂ on a saved video). A small preview plays from
 the site (nothing is saved); press **Start here** and **End here**, or type the times (`1:23`, `1:02:03`), check it

@@ -96,6 +96,13 @@ def look(body: dict):
     return {"url": links[0]}
 
 
+@router.post("/warm")
+def warm():
+    """Opens the connection to YouTube ahead of time (the window came forward)."""
+    saver.warm()
+    return {"ok": True}
+
+
 @router.post("/sizes")
 def sizes(body: dict):
     """The sizes of every quality of a link look() is reading (state "looking" until it's done)."""

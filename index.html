@@ -387,6 +387,8 @@ async function checkClipboard(){
 function saveClip(){ addText($('clip').dataset.links); hideClip(true); }
 function hideClip(quiet){ (($('clip').dataset.links)||'').split('\n').forEach(u=>u&&dismissed.add(u)); $('clip').classList.remove('on'); linksChanged(); }
 window.addEventListener('focus', checkClipboard);
+window.addEventListener('focus', () => post('/api/warm').catch(()=>{}));   // YouTube's connection opened ahead of time
+post('/api/warm').catch(()=>{});
 window.addEventListener('pywebviewready', checkClipboard);
 
 // drag a link (from a browser's address bar or a page) onto the window

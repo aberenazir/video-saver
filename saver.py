@@ -477,6 +477,12 @@ class _UniqueName(yt_dlp.postprocessor.PostProcessor):
         self.job["_fmts"] = (info.get("playlist_index") or 1,
                              [(f.get("format_id"), f.get("filesize"), f.get("filesize_approx"))
                               for f in (info.get("requested_formats") or [info])])
+        fmts = self.job["_fmts"][1]
+        if not self.job.get("part") and not self.job.get("size") and (info.get("playlist_index") or 1) == 1 \
+                and all(fs or fa for _, fs, fa in fmts):
+            # shown on the card now, not only once the site starts sending (another 1-3 s on a slow line)
+            self.job["size"] = sum(fs or fa for _, fs, fa in fmts)
+            self.job["size_exact"] = all(fs for _, fs, _ in fmts)
         info["title"] = _better_title(info)
         base = info["title"]
         if self.job.get("part"):   # just a part: its times in the name, and how ffmpeg cuts it (see _part_args)
@@ -726,6 +732,8 @@ def add(links, quality=None, part=None):
                 made.append(same[0]["id"])
             continue
         job = _new_job(url, quality, part=part)
+        if len(links) <= 3:   # read it the quick way (see look); a long list of links is read one by one as usual
+            look(url, full=bool(part) and job.get("site") == "YouTube")
         _start(job)
         made.append(job["id"])
     return made
@@ -1054,7 +1062,8 @@ def _work(job):
                     log.ydl = ydl
                     job["date_in_name"] = bool(s.get("date_in_name"))
                     ydl.add_post_processor(_UniqueName(ydl, job, mine), when="video")
-                    raw = None if job.get("_read_again") else _looked(job["url"], s["browser"], job)
+                    raw = None if job.get("_read_again") else _looked(
+                        job["url"], s["browser"], job, full=bool(part and not job.get("whole") and job["site"] == "YouTube"))
                     if raw is not None:   # the link was already read when it was pasted (see look)
                         try:
                             return ydl.process_ie_result(raw, download=True)
@@ -1209,35 +1218,115 @@ _looks_lock = threading.Lock()
 LOOK_FRESH = 20 * 60  # the site's file addresses stay valid much longer; a save that fails with one reads it again
 
 
-def look(url):
-    """Starts reading a link in the background (once; again after an error or 20 minutes)."""
+def look(url, full=False):
+    """Starts reading a link in the background (once; again after an error or 20 minutes). For YouTube the quick
+    read leaves out the streamed (HLS) versions and tries without the browser login first (each saves 2-4 s);
+    full=True reads everything, for "Just a part" (its 4K parts come from the streamed version)."""
     s = load_settings()
+    key = url + ("\x00full" if full else "")
     with _looks_lock:
         for k in [k for k, v in LOOKS.items() if time.time() - v["t"] > LOOK_FRESH]:
             LOOKS.pop(k, None)
-        old = LOOKS.get(url)
+        old = LOOKS.get(key)
         if old and old["browser"] == s["browser"] and not (old["done"].is_set() and not old["info"]):
             return old
         entry = {"t": time.time(), "done": threading.Event(), "info": None, "error": "", "browser": s["browser"]}
-        LOOKS[url] = entry
+        LOOKS[key] = entry
         while len(LOOKS) > 20:
             LOOKS.pop(next(iter(LOOKS)))
-    threading.Thread(target=_look_run, args=(url, s, entry), daemon=True).start()
+    threading.Thread(target=_look_run, args=(url, s, entry, full), daemon=True).start()
     return entry
 
 
-def _look_run(url, s, entry):
+_READERS = {}   # (login, full) -> [(made, YoutubeDL)] ready to read the next link
+_readers_lock = threading.Lock()
+
+
+def _reader(key, opts):
+    """A yt-dlp kept open between links: its connections to the site stay open (each new one costs a handshake, ~1 s
+    on a slow line) and it remembers what it fetched before, so reading a link is about a third faster. One link at a
+    time each; renewed after 30 minutes (fresh login cookies)."""
+    with _readers_lock:
+        free = _READERS.setdefault(key, [])
+        while free:
+            made, ydl = free.pop()
+            if time.time() - made < 1800:
+                return made, ydl
+            try:
+                ydl.close()
+            except Exception:
+                pass
+    return time.time(), yt_dlp.YoutubeDL(opts)
+
+
+def _reader_back(key, made, ydl, ok):
+    with _readers_lock:
+        free = _READERS.setdefault(key, [])
+        if ok and len(free) < 2:
+            free.append((made, ydl))
+            return
+    try:
+        ydl.close()
+    except Exception:
+        pass
+
+
+_warmed = [0.0]
+
+
+def warm():
+    """Opens the connection to YouTube ahead of time (when the window comes forward), so the first link pasted
+    doesn't wait for the handshakes. At most every 2 minutes; nothing is read."""
+    if time.time() - _warmed[0] < 120:
+        return
+    _warmed[0] = time.time()
+
+    def go():
+        key = (None, True)
+        made, ydl = _reader(key, {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
+                                  "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log(),
+                                  "extractor_args": {"youtube": {"skip": ["hls"]}}})
+        ok = True
+        try:
+            ydl.urlopen("https://www.youtube.com/generate_204").read()
+        except Exception:
+            ok = False
+        _reader_back(key, made, ydl, ok)
+    threading.Thread(target=go, daemon=True).start()
+
+
+def _look_run(url, s, entry, full=False):
     try:
         if _yt_post(url):
             raise RuntimeError("a YouTube post (photos)")
+        site = site_of(url)
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
                 "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log()}
+        login = None
         if s["browser"]:
-            prof = login_profile(s["browser"], site_of(url))
-            opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False, process=False)
-        if info and info.get("_type", "video") == "video" and "entries" not in info and info.get("formats") is not None:
+            prof = login_profile(s["browser"], site)
+            login = (s["browser"], prof) if prof else (s["browser"],)
+        tries = [login]
+        if site == "YouTube" and not full:
+            # the plain files are enough to save a whole video (and they have the exact sizes); without a login
+            # YouTube is asked fewer questions. A video that needs the login (age-limited, private, members only,
+            # "confirm you're not a bot") is read again with it
+            opts["extractor_args"] = {"youtube": {"skip": ["hls"]}}
+            tries = [None, login] if login else [None]
+        for n, cookies in enumerate(tries):
+            o = dict(opts, **({"cookiesfrombrowser": cookies} if cookies else {}))
+            key = (cookies, bool(opts.get("extractor_args")))
+            made, ydl = _reader(key, o)
+            try:
+                info = ydl.extract_info(url, download=False, process=False)
+                _reader_back(key, made, ydl, True)
+                break
+            except Exception:
+                _reader_back(key, made, ydl, False)
+                if n == len(tries) - 1:
+                    raise
+        usable = [f for f in (info or {}).get("formats") or [] if f.get("url") or f.get("fragments")]
+        if info and info.get("_type", "video") == "video" and "entries" not in info and usable:
             entry["info"] = info
         else:
             entry["error"] = "not a single video"   # a list, a post with photos, a link to another page: read as usual
@@ -1247,11 +1336,11 @@ def _look_run(url, s, entry):
         entry["done"].set()
 
 
-def _looked(url, browser, job=None, wait=120):
+def _looked(url, browser, job=None, wait=120, full=False):
     """A copy of what look() read for this link (waiting for it if it's still reading), or None (then the link is
     read as usual)."""
     import copy
-    entry = LOOKS.get(url)
+    entry = LOOKS.get(url + ("\x00full" if full else ""))
     if not entry or entry["browser"] != browser or time.time() - entry["t"] > LOOK_FRESH:
         return None
     end = time.time() + wait
@@ -1915,6 +2004,8 @@ def preview(url):
     ydl = yt_dlp.YoutubeDL(opts)
     try:
         raw = _looked(url, s["browser"])   # already read when the link was pasted (see look)
+        if site == "YouTube":
+            look(url, full=True)   # everything (with the streamed versions) for the part, while the times are picked
         info = None
         if raw is not None:
             try:
