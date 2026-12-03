@@ -75,6 +75,13 @@ To publish a new version: change the number in `installer/VERSION`, then push a 
 installed copy then offers the update. (Until the repository and a first release exist, the button simply never
 shows.) `VIDEO_SAVER_RELEASES=<url>` points the check at a test file instead of GitHub (only for testing).
 
+### The Android download link
+
+Each Android version is its own release (`android-v1.10`…, never marked Latest; phones read those tags). The workflow
+`.github/workflows/android-link.yml` copies the newest one's `Video-Saver.apk` into the fixed release `android`
+whenever an Android version is published (or from the Actions page, "Run workflow"), so this link always gives the
+newest Android app: https://github.com/aberenazir/video-saver/releases/download/android/Video-Saver.apk
+
 ### Signing (so macOS remembers Full Disk Access)
 
 `build_mac.sh` signs the app with the "Video Saver Local Signing" certificate in this Mac's login Keychain (self-made,

@@ -1,0 +1,68 @@
+# Keeps ONE Android download link that always gives the newest version:
+#   https://github.com/aberenazir/video-saver/releases/download/android/Video-Saver.apk
+# Every Android version is published as its own release "android-v1.10", "android-v1.11"… (that's what the phones'
+# own update check reads). When one is published, this copies its Video-Saver.apk into the fixed release "android",
+# on GitHub's computers (nothing is uploaded from the Mac). The new file is uploaded under another name first and
+# only then swapped in, so the link never stops working. "android" is never marked Latest (the Mac / Windows
+# links use Latest) and its tag doesn't look like "android-v1.2" (so phones never treat it as a version).
+# Also runs from the Actions page ("Run workflow").
+name: Newest Android link
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: android-link
+
+jobs:
+  copy:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'android-v')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      FIXED: android
+    steps:
+      - name: Copy the newest APK to the fixed link
+        run: |
+          set -euo pipefail
+          # the newest published android-vX release that has the APK
+          SRC=$(gh api "repos/$REPO/releases?per_page=100" --jq '
+            [ .[] | select(.draft | not)
+                  | select(.tag_name | test("^android-v[0-9]+(\\.[0-9]+)*$"))
+                  | select(any(.assets[]; .name == "Video-Saver.apk")) ]
+            | sort_by(.tag_name | ltrimstr("android-v") | split(".") | map(tonumber)) | last | .tag_name')
+          [ -n "$SRC" ] && [ "$SRC" != "null" ] || { echo "No Android release with Video-Saver.apk"; exit 1; }
+          VER=${SRC#android-v}
+          echo "Newest Android version: $VER ($SRC)"
+          mkdir in && gh release download "$SRC" -R "$REPO" -p Video-Saver.apk -D in
+          gh api "repos/$REPO/releases/tags/$SRC" --jq .body > notes-src.txt
+          {
+            echo "**This link always gives the newest Video Saver for Android:**"
+            echo "https://github.com/$REPO/releases/download/$FIXED/Video-Saver.apk"
+            echo
+            echo "Now: version $VER. What's new in it:"
+            echo
+            cat notes-src.txt
+          } > notes.txt
+          if ! gh release view "$FIXED" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$FIXED" -R "$REPO" --latest=false --target "${{ github.sha }}" \
+              --title "Video Saver for Android (newest)" --notes-file notes.txt
+          fi
+          RID=$(gh api "repos/$REPO/releases/tags/$FIXED" --jq .id)
+          OLD=$(gh api "repos/$REPO/releases/$RID/assets" --jq '.[] | select(.name=="Video-Saver.apk") | .id')
+          # leftovers of an earlier run that stopped half-way
+          for id in $(gh api "repos/$REPO/releases/$RID/assets" --jq '.[] | select(.name=="Video-Saver.new.apk") | .id'); do
+            gh api -X DELETE "repos/$REPO/releases/assets/$id"
+          done
+          cp in/Video-Saver.apk in/Video-Saver.new.apk
+          gh release upload "$FIXED" -R "$REPO" in/Video-Saver.new.apk
+          NEW=$(gh api "repos/$REPO/releases/$RID/assets" --jq '.[] | select(.name=="Video-Saver.new.apk") | .id')
+          [ -n "$OLD" ] && gh api -X DELETE "repos/$REPO/releases/assets/$OLD"
+          gh api -X PATCH "repos/$REPO/releases/assets/$NEW" -f name=Video-Saver.apk >/dev/null
+          gh release edit "$FIXED" -R "$REPO" --latest=false --title "Video Saver for Android (newest: $VER)" --notes-file notes.txt
+          echo "Done: https://github.com/$REPO/releases/download/$FIXED/Video-Saver.apk is now $VER"
