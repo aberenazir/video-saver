@@ -68,6 +68,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: false   # "latest" only once every file is attached (the "latest" job below)
           files: |
             dist/Video Saver Setup.exe
             dist/Video Saver (portable).zip
@@ -96,4 +97,27 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          make_latest: false
           files: out/*.dmg
+
+  # The download links (releases/latest/download/…) and the apps' ✨ Update follow the release marked "latest". It's
+  # marked only when Windows AND both Macs have attached their files, so a link never points at a release that
+  # doesn't have its file yet (a Mac build waiting for a computer, or cancelled and run again, keeps the old one).
+  latest:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark this release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          for f in Video.Saver.Setup.exe Video.Saver.portable.zip Video.Saver.Apple.Silicon.dmg Video.Saver.Intel.dmg; do
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx "$f" \
+              || { echo "$f is missing: not marking $TAG latest"; exit 1; }
+          done
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --latest
+          echo "$TAG is now latest"
+
