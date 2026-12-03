@@ -20,6 +20,12 @@ the Dock. Close the window or press ⌘Q to quit.
 
 Videos go to **Downloads › Video Saver** until you press **Change…** and pick another folder.
 
+**Sizes as soon as you paste:** the moment a link is pasted (or offered from the clipboard) the app starts reading
+it in the background, and every quality's size shows under the box and on the quality menu (YouTube: about 8-12 s
+on a slow connection, Instagram ~2 s). Save and ✂ Just a part then start from what was read instead of reading the
+link again, so a save starts at once and the part picker opens in a moment. YouTube's player code (a few MB) is kept
+in `<data>/youtube-players`, so it's only downloaded again when YouTube changes it.
+
 **✂ Just a part:** paste the link and press **✂ Just a part** (or ✂ on a saved video). A small preview plays from
 the site (nothing is saved); press **Start here** and **End here**, or type the times (`1:23`, `1:02:03`), check it
 with **▶ Play the part**, pick the quality and press **Save this part**. Only that stretch is downloaded (yt-dlp's

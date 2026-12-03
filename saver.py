@@ -612,6 +612,55 @@ except Exception:
     pass
 
 
+# YouTube's player code (a few MB of JavaScript): yt-dlp keeps it only in memory, so every save and every "Just a
+# part" preview downloaded it again (5-10 s on a slow connection, the biggest part of "Looking at the link…"). Kept
+# on disk here by its version id instead: YouTube changes it every few days, so only the first save after a change
+# waits for it. The newest few are kept.
+PLAYERS = os.path.join(DATA, "youtube-players")
+try:
+    from yt_dlp.extractor.youtube import _video as _ytv
+
+    _load_player_orig = _ytv.YoutubeIE._load_player
+
+    def _load_player_kept(self, video_id, player_url, fatal=True):
+        try:
+            key = self._player_js_cache_key(player_url)
+            self._code_cache
+        except Exception:   # a newer yt-dlp works differently: its own way
+            return _load_player_orig(self, video_id, player_url, fatal)
+        if key not in self._code_cache:
+            path = os.path.join(PLAYERS, re.sub(r"[^\w.-]", "_", key) + ".js")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    code = f.read()
+            except (OSError, UnicodeError):
+                code = ""
+            if len(code) > 100_000:   # a whole player (a cut-off file is fetched again)
+                self._code_cache[key] = code
+                try:
+                    os.utime(path)   # used recently: kept when old ones are cleared
+                except OSError:
+                    pass
+            else:
+                code = _load_player_orig(self, video_id, player_url, fatal)
+                if code and len(code) > 100_000:
+                    try:
+                        os.makedirs(PLAYERS, exist_ok=True)
+                        with open(path + ".tmp", "w", encoding="utf-8") as f:
+                            f.write(code)
+                        os.replace(path + ".tmp", path)
+                        old = sorted(glob.glob(os.path.join(PLAYERS, "*.js")), key=os.path.getmtime)[:-6]
+                        for o in old:
+                            os.remove(o)
+                    except OSError:
+                        pass
+        return self._code_cache.get(key)
+
+    _ytv.YoutubeIE._load_player = _load_player_kept
+except Exception:
+    pass
+
+
 def _kill_work(job):
     for proc in list(_PROCS.get(job.get("_tid"), ())):
         try:
@@ -895,7 +944,7 @@ def _format_opts(quality):
     if not height:
         return {"format": "ba/b"}
     return {"format": "bv*+ba/b", "merge_output_format": "mp4",
-            "format_sort": (["res", "fps"] if quality == "best" else [f"res:{height}", "fps"]) + [FAST_SORT, "proto", "br"]}
+            "format_sort": (["res", "fps"] if quality == "best" else [f"res:{height}", "fps"]) + ["proto", FAST_SORT, "br"]}
 
 
 def _work(job):
@@ -968,10 +1017,11 @@ def _work(job):
         }
         if height:
             # "res" is the SHORT side, so 1080p means 1080x1920 for a vertical Reel/Short/TikTok too (a height
-            # limit would pick 608x1080). Order: sharpest, then smoothest (60fps), then the Mac-friendly codec
-            # (H.264 avoids a lossy conversion), then a plain file over a stream of pieces ("proto": YouTube's
-            # https/DASH copy says its exact size, its HLS twin doesn't, so the "45 MB of 120 MB" total would jump
-            # around), then the highest bitrate.
+            # limit would pick 608x1080). Order: sharpest, then smoothest (60fps), then a plain file over a stream
+            # of pieces ("proto": YouTube's https/DASH copy says its exact size, its HLS twin doesn't, so the size
+            # would be unknown before saving and the "45 MB of 120 MB" total would jump around; it has to come
+            # before the codec, or YouTube's streamed 1080p/720p with the sound already in it wins on "has AAC
+            # sound"), then the Mac-friendly codec (H.264 avoids a lossy conversion), then the highest bitrate.
             opts.update(_format_opts(job["quality"]))
         else:
             opts.update(_format_opts(job["quality"]), postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
@@ -1004,6 +1054,18 @@ def _work(job):
                     log.ydl = ydl
                     job["date_in_name"] = bool(s.get("date_in_name"))
                     ydl.add_post_processor(_UniqueName(ydl, job, mine), when="video")
+                    raw = None if job.get("_read_again") else _looked(job["url"], s["browser"], job)
+                    if raw is not None:   # the link was already read when it was pasted (see look)
+                        try:
+                            return ydl.process_ie_result(raw, download=True)
+                        except Cancelled:
+                            raise
+                        except Exception:
+                            if job["_cancel"]:
+                                raise
+                            job["_read_again"] = True   # e.g. the site's file address ran out: read the link again
+                            done_paths.clear()
+                            log.errors.clear()
                     return ydl.extract_info(job["url"], download=True)
             try:
                 try:
@@ -1135,6 +1197,103 @@ def _stopped(job):
     else:
         job.update(status="cancelled", detail="Stopped", progress=0)
         _drop_partial(job["id"])
+
+
+# ---------------------------------------------------------------- looking at a link before it's saved
+# Reading a link takes most of the wait (YouTube: its page and 2-4 more requests, one after another, 1-7 s each on a
+# slow connection). So it starts the moment a link is pasted, dropped or offered from the clipboard (look), the sizes
+# of every quality show under the box as soon as it's done (sizes), and Save / ✂ Just a part use what was read
+# (_looked, waiting for it if it's still running) instead of reading the link a second time.
+LOOKS = {}            # link -> {"t", "done", "info" (yt-dlp's raw result), "error", "browser", "sizes"}
+_looks_lock = threading.Lock()
+LOOK_FRESH = 20 * 60  # the site's file addresses stay valid much longer; a save that fails with one reads it again
+
+
+def look(url):
+    """Starts reading a link in the background (once; again after an error or 20 minutes)."""
+    s = load_settings()
+    with _looks_lock:
+        for k in [k for k, v in LOOKS.items() if time.time() - v["t"] > LOOK_FRESH]:
+            LOOKS.pop(k, None)
+        old = LOOKS.get(url)
+        if old and old["browser"] == s["browser"] and not (old["done"].is_set() and not old["info"]):
+            return old
+        entry = {"t": time.time(), "done": threading.Event(), "info": None, "error": "", "browser": s["browser"]}
+        LOOKS[url] = entry
+        while len(LOOKS) > 20:
+            LOOKS.pop(next(iter(LOOKS)))
+    threading.Thread(target=_look_run, args=(url, s, entry), daemon=True).start()
+    return entry
+
+
+def _look_run(url, s, entry):
+    try:
+        if _yt_post(url):
+            raise RuntimeError("a YouTube post (photos)")
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
+                "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log()}
+        if s["browser"]:
+            prof = login_profile(s["browser"], site_of(url))
+            opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False, process=False)
+        if info and info.get("_type", "video") == "video" and "entries" not in info and info.get("formats") is not None:
+            entry["info"] = info
+        else:
+            entry["error"] = "not a single video"   # a list, a post with photos, a link to another page: read as usual
+    except Exception as e:
+        entry["error"] = str(e) or "error"
+    finally:
+        entry["done"].set()
+
+
+def _looked(url, browser, job=None, wait=120):
+    """A copy of what look() read for this link (waiting for it if it's still reading), or None (then the link is
+    read as usual)."""
+    import copy
+    entry = LOOKS.get(url)
+    if not entry or entry["browser"] != browser or time.time() - entry["t"] > LOOK_FRESH:
+        return None
+    end = time.time() + wait
+    while not entry["done"].wait(0.3):
+        if (job and job["_cancel"]) or time.time() > end:
+            if job and job["_cancel"]:
+                raise Cancelled()
+            return None
+    try:
+        return copy.deepcopy(entry["info"]) if entry["info"] else None
+    except Exception:
+        return None
+
+
+def sizes(url):
+    """How big the link's video is in every quality, once look() has read it: {"state": "looking" / "done" /
+    "error" / "none", "sizes": {"best": [bytes, exact], …}}."""
+    import copy
+    entry = LOOKS.get(url)
+    if not entry:
+        return {"state": "none"}
+    if not entry["done"].is_set():
+        return {"state": "looking"}
+    if not entry["info"]:
+        return {"state": "error"}
+    if "sizes" not in entry:
+        out, raw = {}, entry["info"]
+        for q, (_, height) in QUALITIES.items():
+            try:
+                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": _Log(),
+                                       "js_runtimes": JS_RUNTIMES, **_format_opts(q)}) as ydl:
+                    info = ydl.process_ie_result(copy.deepcopy(raw), download=False)
+                fmts = info.get("requested_formats") or [info]
+                if not height:   # the MP3 is made at 192 kbit/s
+                    out[q] = [int((info.get("duration") or 0) * 24000), False]
+                else:
+                    out[q] = [int(sum(f.get("filesize") or f.get("filesize_approx") or 0 for f in fmts)),
+                              all(f.get("filesize") for f in fmts)]
+            except Exception:
+                pass
+        entry["sizes"] = out
+    return {"state": "done", "sizes": entry["sizes"], "duration": entry["info"].get("duration") or 0}
 
 
 # ---------------------------------------------------------------- just a part of a video
@@ -1755,7 +1914,15 @@ def preview(url):
         opts["cookiesfrombrowser"] = (s["browser"], prof) if prof else (s["browser"],)
     ydl = yt_dlp.YoutubeDL(opts)
     try:
-        info = ydl.extract_info(url, download=False)
+        raw = _looked(url, s["browser"])   # already read when the link was pasted (see look)
+        info = None
+        if raw is not None:
+            try:
+                info = ydl.process_ie_result(raw, download=False)
+            except Exception:
+                info = None
+        if info is None:
+            info = ydl.extract_info(url, download=False)
     except Exception as e:
         ydl.close()
         low = str(e).lower()

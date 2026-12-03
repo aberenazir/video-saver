@@ -86,6 +86,25 @@ def preview_video(pid: str, request: Request):
                              media_type=r.headers.get("Content-Type") or "video/mp4")
 
 
+@router.post("/look")
+def look(body: dict):
+    """Starts reading a pasted link in the background, so its sizes show at once and Save starts sooner."""
+    links = saver.find_links(body.get("text", ""))
+    if len(links) != 1:
+        return {"url": ""}
+    saver.look(links[0])
+    return {"url": links[0]}
+
+
+@router.post("/sizes")
+def sizes(body: dict):
+    """The sizes of every quality of a link look() is reading (state "looking" until it's done)."""
+    try:
+        return saver.sizes(body.get("url", ""))
+    except Exception:
+        return {"state": "error"}
+
+
 @router.post("/links")
 async def links(req: Request):
     return {"links": saver.find_links((await req.json()).get("text", ""))}

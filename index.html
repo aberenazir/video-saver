@@ -35,6 +35,8 @@ select{padding:9px 10px;border:1px solid var(--line);border-radius:9px;backgroun
 .dest{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;font-size:14px;color:var(--muted)}
 .dest b{color:var(--ink);font-weight:600;overflow-wrap:anywhere}
 .sites{margin-top:10px;font-size:12.5px;color:var(--muted)}
+.sizes{display:none;margin-top:8px;font-size:13px;color:var(--muted)}
+.sizes b{color:var(--ink);font-weight:600}
 .clip{display:none;margin-top:12px;padding:10px 12px;border:1px dashed var(--accent);border-radius:10px;align-items:center;gap:10px;font-size:14px}
 .clip.on{display:flex}
 .clip span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -100,6 +102,7 @@ dialog h3{margin:0 0 14px}
       <button class="btn primary" id="saveBtn" onclick="saveLinks()">Save video</button>
       <button class="btn" title="Choose a start and an end: only that part is downloaded and saved, in the quality you pick" onclick="openPart()">✂ Just a part</button>
     </div>
+    <div class="sizes" id="sizes"></div>
     <div class="clip" id="clip"><span>📋 Link on your clipboard: <b id="clipUrl"></b></span>
       <button class="btn small primary" onclick="saveClip()">Save it</button>
       <button class="btn small" onclick="hideClip()">Not now</button></div>
@@ -267,9 +270,42 @@ async function addText(text){
   catch(e){ showMsg(e.error || 'Something went wrong.'); return false; }
   finally { refresh(); }
 }
-async function saveLinks(){ const t=$('links').value; if(await addText(t)) $('links').value=''; }
+async function saveLinks(){ const t=$('links').value; if(await addText(t)){ $('links').value=''; linksChanged(); } }
 function saveAgain(url){ addText(url); }
 $('links').addEventListener('keydown', e => { if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); saveLinks(); } });
+
+// sizes as soon as a link is pasted: the app starts reading the link right away (look in saver.py), shows every
+// quality's size under the box and on the quality menu, and Save / ✂ Just a part then start from what it read
+let lookUrl = '', lookTimer = null, lookSizes = null, linksTimer = null;
+function linksChanged(){ clearTimeout(linksTimer); linksTimer = setTimeout(()=>{
+  const t = $('links').value.trim() || ($('clip').classList.contains('on') ? $('clip').dataset.links : '');
+  lookUp(t); }, 250); }
+async function lookUp(text){
+  let url = '';
+  if(text){ try { url = (await post('/api/look', {text})).url || ''; } catch(e){} }
+  if(url === lookUrl) return;
+  lookUrl = url; clearTimeout(lookTimer); lookSizes = null; showSizes(url ? 'looking' : null);
+  if(url) pollSizes(url, Date.now());
+}
+async function pollSizes(url, t0){
+  let r; try { r = await post('/api/sizes', {url}); } catch(e){ r = {state:'error'}; }
+  if(url !== lookUrl) return;
+  if(r.state === 'looking' && Date.now()-t0 < 150000){ lookTimer = setTimeout(()=>pollSizes(url, t0), 400); return showSizes('looking'); }
+  lookSizes = r.state === 'done' ? r.sizes : null; showSizes(lookSizes);
+}
+function showSizes(sz){
+  const q = $('quality'), el = $('sizes'), label = k => (S.qualities.find(x=>x.key===k)||{}).label || k;
+  const txt = v => (v[1] ? '' : 'about ') + fmtSize(v[0]);
+  [...q.options].forEach(o => { const v = sz && sz !== 'looking' && sz[o.value];
+    o.textContent = v && v[0] ? `${label(o.value)} · ${txt(v)}` : label(o.value); });
+  if(sz === 'looking'){ el.textContent = 'Checking the size…'; el.style.display = 'block'; return; }
+  const list = sz ? S.qualities.filter(x => sz[x.key] && sz[x.key][0]) : [];
+  if(!list.length){ el.style.display = 'none'; return; }
+  el.innerHTML = list.map(x => (x.key===q.value ? '<b>' : '') + esc(x.label) + ': ' + txt(sz[x.key]) + (x.key===q.value ? '</b>' : '')).join(' · ');
+  el.style.display = 'block';
+}
+$('links').addEventListener('input', linksChanged);
+$('quality').addEventListener('change', () => showSizes(lookSizes));
 $('quality').addEventListener('change', e => setS({quality:e.target.value}));
 
 function reveal(path){ post('/api/reveal', {path}); }
@@ -346,9 +382,10 @@ async function checkClipboard(){
   if(!fresh.length) return hideClip(true);
   $('clipUrl').textContent = fresh.length>1 ? fresh.length+' links' : fresh[0].replace(/^https?:\/\/(www\.)?/,'');
   $('clip').dataset.links = fresh.join('\n'); $('clip').classList.add('on');
+  linksChanged();
 }
 function saveClip(){ addText($('clip').dataset.links); hideClip(true); }
-function hideClip(quiet){ (($('clip').dataset.links)||'').split('\n').forEach(u=>u&&dismissed.add(u)); $('clip').classList.remove('on'); }
+function hideClip(quiet){ (($('clip').dataset.links)||'').split('\n').forEach(u=>u&&dismissed.add(u)); $('clip').classList.remove('on'); linksChanged(); }
 window.addEventListener('focus', checkClipboard);
 window.addEventListener('pywebviewready', checkClipboard);
 
@@ -367,9 +404,9 @@ async function openPart(url){
   const text = url || $('links').value.trim() || ($('clip').classList.contains('on') ? $('clip').dataset.links : '');
   if(!text){ showMsg("Paste the video's link first, then press ✂ Just a part."); $('links').focus(); return; }
   showMsg(''); P = null; pDur = 0; pStopAt = null; pFromBox = !url && !!$('links').value.trim();
-  $('pQuality').innerHTML = $('quality').innerHTML; $('pQuality').value = $('quality').value;
+  $('pQuality').innerHTML = S.qualities.map(x=>`<option value="${x.key}">${esc(x.label)}</option>`).join(''); $('pQuality').value = $('quality').value;
   $('pTitle').textContent = ''; $('pMsg').style.display = 'none'; $('pBox').style.display = 'none';
-  $('pLoad').style.display = ''; $('pLoad').textContent = 'Looking at the link…' + (/youtu/.test(text) ? ' (YouTube takes about 20 seconds)' : '');
+  $('pLoad').style.display = ''; $('pLoad').textContent = 'Looking at the link…' + (/youtu/.test(text) && !(lookUrl && lookSizes) ? ' (YouTube takes about 15 seconds)' : '');
   $('pStart').value = ''; $('pEnd').value = ''; $('pSave').disabled = true;
   partDlg.showModal();
   let r; try { r = await post('/api/preview', {text}); }
