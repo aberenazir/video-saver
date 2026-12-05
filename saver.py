@@ -1235,6 +1235,8 @@ def look(url, full=False):
         while len(LOOKS) > 20:
             LOOKS.pop(next(iter(LOOKS)))
     threading.Thread(target=_look_run, args=(url, s, entry, full), daemon=True).start()
+    if not full and site_of(url) == "YouTube":   # the sizes in about a second, while the full read goes on
+        threading.Thread(target=_quick_run, args=(url, entry), daemon=True).start()
     return entry
 
 
@@ -1256,7 +1258,9 @@ def _reader(key, opts):
                 ydl.close()
             except Exception:
                 pass
-    return time.time(), yt_dlp.YoutubeDL(opts)
+    ydl = yt_dlp.YoutubeDL(opts)
+    _note_sts(ydl)
+    return time.time(), ydl
 
 
 def _reader_back(key, made, ydl, ok):
@@ -1356,23 +1360,192 @@ def _looked(url, browser, job=None, wait=120, full=False):
 
 
 def sizes(url):
-    """How big the link's video is in every quality, once look() has read it: {"state": "looking" / "done" /
-    "error" / "none", "sizes": {"best": [bytes, exact], …}}."""
-    import copy
+    """How big the link's video is in every quality: {"state": "looking" / "quick" / "done" / "error" / "none",
+    "sizes": {"best": [bytes, exact], …}}."""
     entry = LOOKS.get(url)
     if not entry:
         return {"state": "none"}
     if not entry["done"].is_set():
-        return {"state": "looking"}
+        # YouTube: the quick read's sizes, while the full read goes on (state "quick": ask again for the final ones)
+        return {"state": "quick", "sizes": entry["quick_sizes"]} if entry.get("quick_sizes") else {"state": "looking"}
     if not entry["info"]:
+        if entry.get("quick_sizes"):   # the full read failed, the quick one didn't (Save then reads the link again)
+            return {"state": "done", "sizes": entry["quick_sizes"]}
         return {"state": "error"}
     if "sizes" not in entry:
-        out, raw = {}, entry["info"]
+        entry["sizes"] = _sizes_from(entry["info"])
+    return {"state": "done", "sizes": entry["sizes"], "duration": entry["info"].get("duration") or 0}
+
+
+# ---- YouTube sizes in about a second
+# The full read above takes 3-6 s (YouTube's page, its 2.6 MB player script, the script's puzzle). For the sizes,
+# YouTube's player API alone is enough: two of YouTube's apps are asked at the same time (visionos, and the TV app for
+# the versions visionos lacks: 5.1 sound, the 360p file with sound), with no page and no script. Their sizes show
+# at once; the full read still runs (Save uses it) and replaces the sizes if it finds others.
+_VISITOR = os.path.join(DATA, "yt_visitor.txt")   # YouTube's visitor id (without it: "confirm you're not a bot")
+_STS = os.path.join(DATA, "yt_sts.txt")           # the player script's "signature timestamp", noted by the full read
+_SIZE_ONLY = "vs_size_only=1"                     # marks the TV app's locked links: their sizes only, never downloaded
+
+
+def _yt_visitor(ydl, fresh=False):
+    """YouTube's visitor id, kept 3 days."""
+    import urllib.parse
+    from yt_dlp.networking import Request
+    try:
+        if not fresh and time.time() - os.path.getmtime(_VISITOR) < 3 * 86400:
+            with open(_VISITOR) as f:
+                v = f.read().strip()
+            if v:
+                return v
+    except OSError:
+        pass
+    ua = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/131.0.0.0 Safari/537.36")
+    raw = ydl.urlopen(Request("https://www.youtube.com/sw.js_data", headers={"User-Agent": ua})).read().decode(
+        "utf-8", "replace")
+    m = re.search(r'"(Cg[A-Za-z0-9_%-]{20,})"', raw)
+    if not m:
+        raise RuntimeError("no visitor id")
+    v = urllib.parse.unquote(m.group(1))
+    with open(_VISITOR + ".tmp", "w") as f:
+        f.write(v)
+    os.replace(_VISITOR + ".tmp", _VISITOR)
+    return v
+
+
+def _note_sts(ydl):
+    """The full read loads the player script anyway: note its timestamp for the quick read's TV request."""
+    try:
+        ie = ydl.get_info_extractor("Youtube")
+        if getattr(ie, "_vs_sts_noted", False):
+            return
+        orig = ie._extract_signature_timestamp
+
+        def noted(*a, **k):
+            sts = orig(*a, **k)
+            if sts:
+                try:
+                    with open(_STS + ".tmp", "w") as f:
+                        f.write(str(sts))
+                    os.replace(_STS + ".tmp", _STS)
+                except OSError:
+                    pass
+            return sts
+        ie._extract_signature_timestamp, ie._vs_sts_noted = noted, True
+    except Exception:
+        pass
+
+
+def _size_only_tv(ie):
+    """The TV app's answer: it needs the player script's timestamp (the last full read noted it), and its links are
+    locked (only the script would open them) but their sizes are plain: taken as they are, marked size-only."""
+    import urllib.parse
+    try:
+        with open(_STS) as f:
+            sts = int(f.read().strip())
+    except (OSError, ValueError):
+        sts = 20787   # a recent one (Dec 2026), until a full read notes the current one
+    tv = {"on": False}
+    orig_pr, orig_ctx, orig_resp = ie._extract_player_response, ie._generate_player_context, ie._extract_response
+
+    def player_response(client, *a, **k):
+        tv["on"] = str(client).startswith("tv")
+        try:
+            return orig_pr(client, *a, **k)
+        finally:
+            tv["on"] = False
+
+    def context(*a, **k):
+        if tv["on"] and sts and not (a and a[0]) and not k.get("sts"):
+            k["sts"] = sts
+        return orig_ctx(*a, **k)
+
+    def unlocked(*a, **k):
+        r = orig_resp(*a, **k)
+        if k.get("ep") == "player" and str(k.get("default_client") or "").startswith("tv") and isinstance(r, dict):
+            for key in ("formats", "adaptiveFormats"):
+                for f in (r.get("streamingData") or {}).get(key) or []:
+                    sc = f.pop("signatureCipher", None)
+                    u = (urllib.parse.parse_qs(sc).get("url") or [""])[0] if sc else f.get("url")
+                    if u:
+                        parts = urllib.parse.urlsplit(u)
+                        q = [(a_, b) for a_, b in urllib.parse.parse_qsl(parts.query) if a_ != "n"]
+                        f["url"] = parts._replace(query=urllib.parse.urlencode(q)).geturl() + "&" + _SIZE_ONLY
+        return r
+    ie._extract_player_response, ie._generate_player_context, ie._extract_response = player_response, context, unlocked
+
+
+def _yt_quick(url):
+    """A YouTube link's details from the player API alone (about a second), or None (another site, a live stream,
+    a video that needs the login, or any problem: then the full read gives the sizes)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from yt_dlp.extractor.youtube import YoutubeIE
+    if not YoutubeIE.suitable(url):
+        return None
+    base = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 15, "retries": 1,
+            "logger": _Log(), "js_runtimes": JS_RUNTIMES}
+    for fresh in (False, True):
+        try:
+            with yt_dlp.YoutubeDL(dict(base)) as ydl:
+                vd = _yt_visitor(ydl, fresh)
+
+            def ask(client):
+                # each app its own settings (YoutubeDL keeps the dict it's given: a shared one mixes the two up)
+                with yt_dlp.YoutubeDL(dict(base, extractor_args={"youtube": {
+                        "player_client": [client], "player_skip": ["webpage", "configs", "js", "initial_data"],
+                        "skip": ["hls"], "visitor_data": [vd]}})) as ydl:
+                    ie = ydl.get_info_extractor("Youtube")
+                    if client.startswith("tv"):
+                        _size_only_tv(ie)
+                    return ydl.extract_info(url, download=False, process=False)
+            with ThreadPoolExecutor(2) as pool:
+                tv_job = pool.submit(ask, "tv_samsung")
+                info = ask("visionos")
+                try:
+                    tv = tv_job.result()
+                except Exception:
+                    tv = None
+            if tv:   # visionos first, then the versions only the TV app has (as yt-dlp merges its apps)
+                have = {f.get("format_id") for f in info.get("formats") or []}
+                info["formats"] = (info.get("formats") or []) + [f for f in tv.get("formats") or []
+                                                                 if f.get("format_id") not in have]
+            if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
+                return None
+            if not any(f.get("filesize") and (f.get("vcodec") or "none") != "none" for f in info.get("formats") or []):
+                return None
+            return info
+        except Exception:
+            continue
+    return None
+
+
+def _quick_run(url, entry):
+    """The quick read's sizes, unless the full read was faster."""
+    try:
+        info = _yt_quick(url)
+        if info and not entry["done"].is_set():
+            sz = _sizes_from(info)
+            if sz and not entry["done"].is_set():
+                entry["quick_sizes"] = sz
+    except Exception:
+        pass
+
+
+def _sizes_from(raw):
+    """The size of every quality, from one read of a link: the same choice rules as a save. One YoutubeDL for them
+    all (only its rules change between qualities)."""
+    import copy
+    out = {}
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": _Log(), "js_runtimes": JS_RUNTIMES})
+    try:
         for q, (_, height) in QUALITIES.items():
             try:
-                with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": _Log(),
-                                       "js_runtimes": JS_RUNTIMES, **_format_opts(q)}) as ydl:
-                    info = ydl.process_ie_result(copy.deepcopy(raw), download=False)
+                fo = _format_opts(q)
+                for k in ("format", "format_sort", "merge_output_format"):
+                    ydl.params.pop(k, None)
+                ydl.params.update(fo)
+                ydl.format_selector = ydl.build_format_selector(fo["format"])
+                info = ydl.process_ie_result(copy.deepcopy(raw), download=False)
                 fmts = info.get("requested_formats") or [info]
                 if not height:   # the MP3 is made at 192 kbit/s
                     out[q] = [int((info.get("duration") or 0) * 24000), False]
@@ -1381,8 +1554,9 @@ def sizes(url):
                               all(f.get("filesize") for f in fmts)]
             except Exception:
                 pass
-        entry["sizes"] = out
-    return {"state": "done", "sizes": entry["sizes"], "duration": entry["info"].get("duration") or 0}
+    finally:
+        ydl.close()
+    return out
 
 
 # ---------------------------------------------------------------- just a part of a video

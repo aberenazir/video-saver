@@ -37,6 +37,9 @@ select{padding:9px 10px;border:1px solid var(--line);border-radius:9px;backgroun
 .sites{margin-top:10px;font-size:12.5px;color:var(--muted)}
 .sizes{display:none;margin-top:8px;font-size:13px;color:var(--muted)}
 .sizes b{color:var(--ink);font-weight:600}
+.spin{display:inline-block;width:9px;height:9px;border:1.5px solid var(--line);border-top-color:var(--muted);border-radius:50%;
+  vertical-align:-1px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 .clip{display:none;margin-top:12px;padding:10px 12px;border:1px dashed var(--accent);border-radius:10px;align-items:center;gap:10px;font-size:14px}
 .clip.on{display:flex}
 .clip span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -290,15 +293,20 @@ async function lookUp(text){
 async function pollSizes(url, t0){
   let r; try { r = await post('/api/sizes', {url}); } catch(e){ r = {state:'error'}; }
   if(url !== lookUrl) return;
-  if(r.state === 'looking' && Date.now()-t0 < 150000){ lookTimer = setTimeout(()=>pollSizes(url, t0), 400); return showSizes('looking'); }
-  lookSizes = r.state === 'done' ? r.sizes : null; showSizes(lookSizes);
+  if(r.state === 'looking' && Date.now()-t0 < 150000){ lookTimer = setTimeout(()=>pollSizes(url, t0), 250); return showSizes('looking'); }
+  // YouTube: the quick sizes first (about a second), then the full read's (the same, or they replace them)
+  if(r.state === 'quick' && Date.now()-t0 < 150000){ lookTimer = setTimeout(()=>pollSizes(url, t0), 500); }
+  lookSizes = r.state === 'done' || r.state === 'quick' ? r.sizes : null; showSizes(lookSizes);
 }
 function showSizes(sz){
   const q = $('quality'), el = $('sizes'), label = k => (S.qualities.find(x=>x.key===k)||{}).label || k;
   const txt = v => (v[1] ? '' : 'about ') + fmtSize(v[0]);
   [...q.options].forEach(o => { const v = sz && sz !== 'looking' && sz[o.value];
-    o.textContent = v && v[0] ? `${label(o.value)} · ${txt(v)}` : label(o.value); });
-  if(sz === 'looking'){ el.textContent = 'Checking the size…'; el.style.display = 'block'; return; }
+    o.textContent = v && v[0] ? `${label(o.value)} · ${txt(v)}` : sz === 'looking' ? `${label(o.value)} · …` : label(o.value); });
+  if(sz === 'looking'){   // a small spinning ring in each size's place until the sizes are in
+    el.innerHTML = S.qualities.map(x => (x.key===q.value ? '<b>' : '') + esc(x.label) + ': <span class="spin" title="Checking the size…"></span>'
+      + (x.key===q.value ? '</b>' : '')).join(' · ');
+    el.style.display = 'block'; return; }
   const list = sz ? S.qualities.filter(x => sz[x.key] && sz[x.key][0]) : [];
   if(!list.length){ el.style.display = 'none'; return; }
   el.innerHTML = list.map(x => (x.key===q.value ? '<b>' : '') + esc(x.label) + ': ' + txt(sz[x.key]) + (x.key===q.value ? '</b>' : '')).join(' · ');
