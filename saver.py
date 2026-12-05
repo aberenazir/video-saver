@@ -4,7 +4,7 @@ Paste a link from YouTube, Instagram, TikTok, X, Facebook, Reddit, Vimeo, Pinter
 (anything yt-dlp knows) and the video is saved into the Finder folder you chose, made Mac-friendly (H.264/AAC)
 so it opens in QuickTime, iMovie, CapCut and ThumbStudio Video.
 """
-import glob, json, logging, os, re, shutil, subprocess, sys, threading, time, uuid
+import copy, glob, json, logging, os, re, shutil, subprocess, sys, threading, time, uuid
 
 MAC, WINDOWS = sys.platform == "darwin", os.name == "nt"
 # FROZEN = the self-contained app (PyInstaller: Python and every package inside the app). Link Transcriber and the
@@ -1019,6 +1019,8 @@ def _work(job):
             # stall protection: below 50 KB/s the link is fetched again on a fresh connection (a stuck server
             # or a throttled one), and big files come in 10 MB pieces (YouTube slows unbroken downloads)
             "throttledratelimit": 50_000, "http_chunk_size": 10_485_760,
+            # streamed videos (X, Facebook, Instagram, Vimeo…) come in small pieces: 6 at a time, not one by one
+            "concurrent_fragment_downloads": 6,
             "progress_hooks": [hook], "post_hooks": [post], "ignoreerrors": "only_download",
             "postprocessor_hooks": [stop_check],
             "noprogress": True, "updatetime": False, "logger": log,  # file date = when you saved it, so it's on top in Finder
@@ -1065,6 +1067,7 @@ def _work(job):
                     raw = None if job.get("_read_again") else _looked(
                         job["url"], s["browser"], job, full=bool(part and not job.get("whole") and job["site"] == "YouTube"))
                     if raw is not None:   # the link was already read when it was pasted (see look)
+                        _with_look_cookies(ydl, job["url"])
                         try:
                             return ydl.process_ie_result(raw, download=True)
                         except Cancelled:
@@ -1323,6 +1326,8 @@ def _look_run(url, s, entry, full=False):
             made, ydl = _reader(key, o)
             try:
                 info = ydl.extract_info(url, download=False, process=False)
+                # the site's cookies from this read: some sites' file links only open with them (TikTok: 403)
+                entry["cookies"] = [copy.copy(c) for c in ydl.cookiejar]
                 _reader_back(key, made, ydl, True)
                 break
             except Exception:
@@ -1338,6 +1343,19 @@ def _look_run(url, s, entry, full=False):
         entry["error"] = str(e) or "error"
     finally:
         entry["done"].set()
+
+
+def _with_look_cookies(ydl, url, full=False):
+    """Before a save uses what look() read: the cookies of that read. TikTok's file links only open with the
+    cookies of the visit that found them (without them every TikTok save failed with "403 Forbidden")."""
+    entry = LOOKS.get(url + ("\x00full" if full else ""))
+    if not entry or site_of(url) == "YouTube":
+        return
+    for c in entry.get("cookies") or []:
+        try:
+            ydl.cookiejar.set_cookie(copy.copy(c))
+        except Exception:
+            pass
 
 
 def _looked(url, browser, job=None, wait=120, full=False):
@@ -2153,6 +2171,172 @@ def _call_downloader(self, tmpfilename, info_dict):
 
 
 _FFmpegFD._call_downloader = _call_downloader
+
+
+# ---------------------------------------------------------------- whole files in pieces, several at a time
+# yt-dlp fetches a plain video file over one connection, and sites slow each connection down (YouTube to about the
+# playing speed). So a file of known size (4 MB or more) is fetched in pieces, 6 at a time, each written into its place
+# in the .part file; the finished pieces are noted next to it (.part.pieces), so Pause / Resume keeps them. Small files,
+# a server that ignores piece requests, a site that needs a browser's handshake, or a .part begun the old way:
+# yt-dlp's own single connection, as before.
+from yt_dlp.downloader.http import HttpFD as _HttpFD   # noqa: E402
+_http_download = _HttpFD.real_download
+PIECE_WORKERS = 6
+
+
+def _file_size(ydl, url, headers):
+    from yt_dlp.networking import Request
+    with ydl.urlopen(Request(url, headers=dict(headers, Range="bytes=0-0"))) as r:
+        m = re.search(r"/(\d+)", r.headers.get("Content-Range") or "")
+        return int(m.group(1)) if r.status == 206 and m else None
+
+
+def _drop(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _parallel_http(fd, filename, info):
+    from concurrent.futures import ThreadPoolExecutor
+    from yt_dlp.networking import Request
+    if os.environ.get("SAVER_ONE_CONNECTION") == "1" or info.get("request_data") or filename == "-":
+        return None
+    try:
+        if fd._get_impersonate_target(info) is not None:   # needs a browser's handshake: yt-dlp's own way
+            return None
+    except Exception:
+        pass
+    url = info["url"]
+    headers = dict(info.get("http_headers") or {})
+    headers["Accept-Encoding"] = "identity"
+    if "Range" in headers or (info.get("downloader_options") or {}).get("is_live"):
+        return None
+    tmp = fd.temp_name(filename)
+    note = tmp + ".pieces"
+    if os.path.exists(tmp) and not os.path.exists(note):
+        return None   # begun the old way: carry on that way
+    size = info.get("filesize")
+    if not size:
+        try:
+            size = _file_size(fd.ydl, url, headers)
+        except Exception:
+            return None
+    if not size or size < 4 * 1024 * 1024:
+        return None
+    piece = 2 * 1024 * 1024 if size < 40 * 1024 * 1024 else 4 * 1024 * 1024
+    pieces = [(o, min(o + piece, size) - 1) for o in range(0, size, piece)]
+    done = set()
+    try:
+        with open(note) as f:
+            saved = json.load(f)
+        if saved.get("size") == size and saved.get("piece") == piece and os.path.getsize(tmp) == size:
+            done = set(saved.get("done") or [])
+    except Exception:
+        pass
+    lock = threading.Lock()
+    got = [sum(pieces[i][1] - pieces[i][0] + 1 for i in done)]
+    first, t0 = got[0], time.time()
+    failed, stop = [], threading.Event()
+    fd.report_destination(filename)
+
+    def save_note():
+        with open(note + ".tmp", "w") as f:
+            json.dump({"size": size, "piece": piece, "done": sorted(done)}, f)
+        os.replace(note + ".tmp", note)
+    if not done:   # a fresh start: the file at its full size, and its note at once (so a Pause right away resumes)
+        os.makedirs(os.path.dirname(os.path.abspath(tmp)), exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.truncate(size)
+        save_note()
+    out = os.open(tmp, os.O_RDWR | getattr(os, "O_BINARY", 0))
+
+    def write_at(chunk, pos):
+        if hasattr(os, "pwrite"):
+            os.pwrite(out, chunk, pos)
+        else:   # Windows: no pwrite, so one writer at a time
+            with lock:
+                os.lseek(out, pos, 0)
+                os.write(out, chunk)
+
+    def fetch(i):
+        a, b = pieces[i]
+        for attempt in range(8):
+            if stop.is_set():
+                return
+            pos, n = a, 0
+            try:
+                with fd.ydl.urlopen(Request(url, headers=dict(headers, Range=f"bytes={a}-{b}"))) as r:
+                    if r.status != 206:
+                        raise RuntimeError(f"the server sent the whole file ({r.status}), not the piece")
+                    while pos <= b:
+                        if stop.is_set():   # Pause / Stop / another piece failed
+                            with lock:
+                                got[0] -= n
+                            return
+                        chunk = r.read(min(131072, b - pos + 1))
+                        if not chunk:
+                            break
+                        write_at(chunk, pos)
+                        pos += len(chunk)
+                        n += len(chunk)
+                        with lock:
+                            got[0] += len(chunk)
+                if pos > b:
+                    with lock:
+                        done.add(i)
+                        save_note()
+                    return
+                raise RuntimeError("the piece ended early")
+            except Exception as e:
+                with lock:
+                    got[0] -= n
+                if "whole file" in str(e) or attempt == 7:
+                    failed.append(e)
+                    stop.set()
+                    return
+                time.sleep(min(8, 1 + attempt * 2))
+
+    pool = ThreadPoolExecutor(PIECE_WORKERS)
+    jobs = [pool.submit(fetch, i) for i in range(len(pieces)) if i not in done]
+    try:
+        while not all(j.done() for j in jobs):
+            time.sleep(0.5)
+            now = time.time()
+            with lock:
+                have = got[0]
+            speed = (have - first) / max(0.5, now - t0)
+            # the progress hook raises Cancelled on Pause / Stop: the pieces stop at their next read
+            fd._hook_progress({"status": "downloading", "downloaded_bytes": have, "total_bytes": size,
+                               "tmpfilename": tmp, "filename": filename, "speed": speed,
+                               "eta": int((size - have) / speed) if speed > 1000 else None,
+                               "elapsed": now - t0, "ctx_id": info.get("ctx_id")}, info)
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        pool.shutdown(wait=True)
+        os.close(out)
+    if failed or len(done) != len(pieces):
+        if not done and failed and "whole file" in str(failed[0]):
+            _drop(tmp)
+            _drop(note)
+            return None   # the server doesn't do pieces: the usual way
+        raise failed[0] if failed else RuntimeError("some pieces are missing")
+    fd.try_rename(tmp, filename)
+    _drop(note)
+    fd._hook_progress({"downloaded_bytes": size, "total_bytes": size, "filename": filename, "status": "finished",
+                       "elapsed": time.time() - t0, "ctx_id": info.get("ctx_id")}, info)
+    return True
+
+
+def _http_real_download(self, filename, info_dict):
+    r = _parallel_http(self, filename, info_dict)
+    return _http_download(self, filename, info_dict) if r is None else r
+
+
+_HttpFD.real_download = _http_real_download
 
 
 # the preview you pick the part in: a small copy streamed from the site through this app (so logins and the site's
