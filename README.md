@@ -30,6 +30,13 @@ Since 2.8 YouTube is read the quick way (3-6 s instead of 9-17 s on a slow line)
 limited, private, members only), and with a yt-dlp kept open between links (its connections stay open; opened ahead
 of time when the window comes forward). Every save starts this way, also drag-and-drop and "Save again". "Just a part"
 also reads everything (with the streamed versions, for its 4K parts) in the background while you pick the times.
+Other sites' sizes are exact too (since 3.1): when a site doesn't say how big its files are (X, Instagram), each
+chosen file's server is asked for its first byte, all at once (at most 6 s). X is read in one request instead of three
+(the guest pass is kept an hour in `<data>/x_guest.json`; the streamed HLS list is only fetched when a post has no
+MP4) and its plain MP4 is saved instead of two streams joined (same size, 2-20× faster). Instagram without a login
+skips its home page and "ruling" requests (only used for a request that needs curl_cffi, which the app doesn't have).
+TikTok's slow first page gets 60 s instead of 20. A post that can hold videos and photos (X, Instagram /p/, Bluesky)
+has its photos looked for while the video downloads, once.
 
 **✂ Just a part:** paste the link and press **✂ Just a part** (or ✂ on a saved video). A small preview plays from
 the site (nothing is saved); press **Start here** and **End here**, or type the times (`1:23`, `1:02:03`), check it

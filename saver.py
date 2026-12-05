@@ -1025,6 +1025,8 @@ def _work(job):
             "postprocessor_hooks": [stop_check],
             "noprogress": True, "updatetime": False, "logger": log,  # file date = when you saved it, so it's on top in Finder
         }
+        if job["site"] == "TikTok":   # TikTok answers its first page visit slowly (15-20 s seen): don't give up at 20
+            opts["socket_timeout"] = 60
         if height:
             # "res" is the SHORT side, so 1080p means 1080x1920 for a vertical Reel/Short/TikTok too (a height
             # limit would pick 608x1080). Order: sharpest, then smoothest (60fps), then a plain file over a stream
@@ -1052,13 +1054,16 @@ def _work(job):
             os.makedirs(os.path.join(PARTIAL, job["id"]), exist_ok=True)
             threading.Thread(target=_watch_part, args=(job,), daemon=True).start()
         pending = job.get("pending") or []
-        photos, video_error, vids = [], None, []
+        photos, video_error, vids, early = [], None, [], None
         if pending and all(os.path.exists(p) for p in pending):
             # paused while converting: the download itself was finished, so only the conversion is redone
             done_paths, vids = list(pending), job.get("vids") or []
         elif _yt_post(job["url"]):   # a YouTube post holds photos (yt-dlp doesn't read posts)
             photos = save_photos(job, s, folder)
         else:
+            if height and not part and MIXED.search(job["url"]):   # its photos are looked for while the video comes
+                early = _photos_meanwhile(job, s)
+
             def download(o):
                 with yt_dlp.YoutubeDL(o) as ydl:
                     log.ydl = ydl
@@ -1127,7 +1132,7 @@ def _work(job):
                 video_error = e
             if video_error is not None:
                 try:
-                    photos = save_photos(job, s, folder)
+                    photos = save_photos(job, s, folder, early=early)
                 except Cancelled:
                     raise
                 except Exception as e:
@@ -1136,7 +1141,7 @@ def _work(job):
                 if not photos:
                     raise video_error
             elif height and not part and MIXED.search(job["url"]):   # a post with videos AND photos: the photos too
-                photos = save_photos(job, s, folder, quiet=True)
+                photos = save_photos(job, s, folder, quiet=True, early=early)
         if part and job.get("whole") and not job.get("already") and not job.get("cut"):
             job["pending"] = list(dict.fromkeys(done_paths))   # paused while cutting: Resume cuts these again
             _save_queue()
@@ -1233,7 +1238,8 @@ def look(url, full=False):
         old = LOOKS.get(key)
         if old and old["browser"] == s["browser"] and not (old["done"].is_set() and not old["info"]):
             return old
-        entry = {"t": time.time(), "done": threading.Event(), "info": None, "error": "", "browser": s["browser"]}
+        entry = {"t": time.time(), "done": threading.Event(), "info": None, "error": "", "browser": s["browser"],
+                 "sizes_lock": threading.Lock()}
         LOOKS[key] = entry
         while len(LOOKS) > 20:
             LOOKS.pop(next(iter(LOOKS)))
@@ -1243,7 +1249,7 @@ def look(url, full=False):
     return entry
 
 
-_READERS = {}   # (login, full) -> [(made, YoutubeDL)] ready to read the next link
+_READERS = {}   # (login, YouTube quick read, time limit) -> [(made, YoutubeDL)] ready to read the next link
 _readers_lock = threading.Lock()
 
 
@@ -1289,7 +1295,7 @@ def warm():
     _warmed[0] = time.time()
 
     def go():
-        key = (None, True)
+        key = (None, True, 20)
         made, ydl = _reader(key, {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
                                   "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log(),
                                   "extractor_args": {"youtube": {"skip": ["hls"]}}})
@@ -1309,6 +1315,8 @@ def _look_run(url, s, entry, full=False):
         site = site_of(url)
         opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "js_runtimes": JS_RUNTIMES,
                 "ffmpeg_location": FFMPEG, "socket_timeout": 20, "retries": 3, "logger": _Log()}
+        if site == "TikTok":   # TikTok answers its first page visit slowly (15-20 s seen): don't give up at 20
+            opts["socket_timeout"] = 60
         login = None
         if s["browser"]:
             prof = login_profile(s["browser"], site)
@@ -1322,7 +1330,7 @@ def _look_run(url, s, entry, full=False):
             tries = [None, login] if login else [None]
         for n, cookies in enumerate(tries):
             o = dict(opts, **({"cookiesfrombrowser": cookies} if cookies else {}))
-            key = (cookies, bool(opts.get("extractor_args")))
+            key = (cookies, bool(opts.get("extractor_args")), opts["socket_timeout"])
             made, ydl = _reader(key, o)
             try:
                 info = ydl.extract_info(url, download=False, process=False)
@@ -1390,8 +1398,9 @@ def sizes(url):
         if entry.get("quick_sizes"):   # the full read failed, the quick one didn't (Save then reads the link again)
             return {"state": "done", "sizes": entry["quick_sizes"]}
         return {"state": "error"}
-    if "sizes" not in entry:
-        entry["sizes"] = _sizes_from(entry["info"])
+    with entry["sizes_lock"]:   # worked out once (other sites' exact sizes take up to 6 s), however often it's asked
+        if "sizes" not in entry:
+            entry["sizes"] = _sizes_from(entry["info"], url)
     return {"state": "done", "sizes": entry["sizes"], "duration": entry["info"].get("duration") or 0}
 
 
@@ -1549,11 +1558,12 @@ def _quick_run(url, entry):
         pass
 
 
-def _sizes_from(raw):
+def _sizes_from(raw, url=""):
     """The size of every quality, from one read of a link: the same choice rules as a save. One YoutubeDL for them
-    all (only its rules change between qualities)."""
+    all (only its rules change between qualities). Sites that don't say their files' sizes get them asked
+    (_exact_sizes)."""
     import copy
-    out = {}
+    out, picks = {}, {}
     ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "logger": _Log(), "js_runtimes": JS_RUNTIMES})
     try:
         for q, (_, height) in QUALITIES.items():
@@ -1564,17 +1574,54 @@ def _sizes_from(raw):
                 ydl.params.update(fo)
                 ydl.format_selector = ydl.build_format_selector(fo["format"])
                 info = ydl.process_ie_result(copy.deepcopy(raw), download=False)
-                fmts = info.get("requested_formats") or [info]
-                if not height:   # the MP3 is made at 192 kbit/s
-                    out[q] = [int((info.get("duration") or 0) * 24000), False]
-                else:
-                    out[q] = [int(sum(f.get("filesize") or f.get("filesize_approx") or 0 for f in fmts)),
-                              all(f.get("filesize") for f in fmts)]
+                picks[q] = (info, info.get("requested_formats") or [info])
             except Exception:
                 pass
+        if url and site_of(url) != "YouTube":
+            # the MP3's size comes from the length, not from a file: only the video qualities' files are asked
+            _exact_sizes(ydl, url, [f for q, (_, fs) in picks.items() if QUALITIES[q][1] for f in fs],
+                         [f for _, fs in picks.values() for f in fs])
+        for q, (info, fmts) in picks.items():
+            if not QUALITIES[q][1]:   # the MP3 is made at 192 kbit/s
+                dur = info.get("duration") or next((f["filesize"] / (f["tbr"] * 125) for f in fmts
+                                                    if f.get("filesize") and f.get("tbr")), 0)
+                out[q] = [int(dur * 24000), False]
+            else:
+                out[q] = [int(sum(f.get("filesize") or f.get("filesize_approx") or 0 for f in fmts)),
+                          all(f.get("filesize") for f in fmts)]
     finally:
         ydl.close()
     return out
+
+
+def _exact_sizes(ydl, url, parts, also=()):
+    """Sites that don't say how big their files are (Instagram, X's MP4s): each chosen file's server is asked (the
+    first byte only), all at the same time, for at most 6 s. Streamed (HLS / DASH) versions keep their estimate."""
+    todo = {}
+    for f in parts:
+        if not f.get("filesize") and f.get("url") and (f.get("protocol") or "https") in ("http", "https"):
+            todo.setdefault(f["url"], []).append(f)
+    if not todo:
+        return
+    _with_look_cookies(ydl, url)
+    got = {}
+
+    def ask(u, headers):
+        try:
+            got[u] = _file_size(ydl, u, headers)
+        except Exception:
+            pass
+
+    threads = [threading.Thread(target=ask, args=(u, dict(fs[0].get("http_headers") or {})), daemon=True)
+               for u, fs in todo.items()]
+    for t in threads:
+        t.start()
+    end = time.time() + 6
+    for t in threads:
+        t.join(max(0.0, end - time.time()))
+    for f in list(parts) + list(also):   # the same file chosen for another quality (the sound for the MP3)
+        if not f.get("filesize") and got.get(f.get("url")):
+            f["filesize"] = got[f["url"]]
 
 
 # ---------------------------------------------------------------- just a part of a video
@@ -2505,8 +2552,10 @@ class _PhotoLog(logging.Handler):
             self.errors.append(record.getMessage())
 
 
-def _gallery_photos(job, s, tmp):
-    """The photos of a post, as the site's original files. Videos and music in the post are skipped here."""
+def _gallery_photos(job, s, tmp, quiet=False):
+    """The photos of a post, as the site's original files. Videos and music in the post are skipped here. `quiet`:
+    the photos next to a post's video, looked for while the video downloads (no progress of their own, no second
+    try: a post with a video and no photos is the usual case, not a slow site)."""
     from gallery_dl import config as gconf, job as gjob, exception as gexc
     found = []
 
@@ -2517,12 +2566,14 @@ def _gallery_photos(job, s, tmp):
             if (kwdict.get("extension") or "").lower() not in PHOTO_EXT:
                 return
             n = len(found) + 1
-            job["detail"] = f"Saving photo {n}" + (f" of {kwdict['count']}" if kwdict.get("count") else "") + "…"
+            if not quiet:
+                job["detail"] = f"Saving photo {n}" + (f" of {kwdict['count']}" if kwdict.get("count") else "") + "…"
             super().handle_url(url, kwdict)
             p = self.pathfmt.path
             if p and os.path.exists(p):
                 found.append((p, dict(kwdict), url))
-                job["got"] = job["size"] = job.get("got", 0) + os.path.getsize(p)
+                if not quiet:
+                    job["got"] = job["size"] = job.get("got", 0) + os.path.getsize(p)
 
     while not _photo_lock.acquire(timeout=0.3):
         if job["_cancel"]:
@@ -2546,7 +2597,7 @@ def _gallery_photos(job, s, tmp):
             gconf.set(("extractor",), "cookies", cookies)
         for attempt in range(2):   # a site that is slowing us down sometimes answers with nothing: ask once more
             _Job(job["url"]).run()
-            if found or job["_cancel"] or attempt:
+            if found or job["_cancel"] or attempt or quiet:
                 break
             job["detail"] = "Looking for photos again…"
             for _ in range(15):
@@ -2591,9 +2642,35 @@ def _photos_saved_before(url):
     return None
 
 
-def save_photos(job, s, folder, quiet=False):
+def _photos_meanwhile(job, s):
+    """Starts looking for a mixed post's photos (X, Instagram /p/, Bluesky) now, while its video downloads: they
+    were looked for after it, a second reading of the post. Returns what save_photos waits on."""
+    box = {}
+    tmp = os.path.join(PARTIAL, job["id"], "photos-meanwhile")
+
+    def run():
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp, exist_ok=True)
+            box["got"] = _gallery_photos(job, s, tmp, quiet=True)
+        except BaseException as e:
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+    def result():
+        t.join(120)
+        if "error" in box:
+            raise box["error"]
+        return box.get("got") or []
+    return result
+
+
+def save_photos(job, s, folder, quiet=False, early=None):
     """Saves the post's photos into the folder and returns their paths ([] when the post has none). `quiet` (photos
-    next to the videos of a mixed post) never fails the save: a problem only means no extra photos."""
+    next to the videos of a mixed post) never fails the save: a problem only means no extra photos. `early`: the
+    look started while the video downloaded (_photos_meanwhile)."""
     tmp = os.path.join(PARTIAL, job["id"], "photos")
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
@@ -2604,8 +2681,19 @@ def save_photos(job, s, folder, quiet=False):
                        thumbnail=job["thumbnail"] or before.get("thumbnail", ""), photo_count=len(before["paths"]))
             return list(before["paths"])
         job["detail"] = "Looking for photos…"
+    got = None
+    if early:   # it must end before another look: gallery-dl's settings are shared
+        try:
+            got = early()
+        except Cancelled:
+            raise
+        except Exception:
+            if quiet:
+                return []
+            got = None
     try:
-        got = _yt_post_photos(job, s, tmp) if _yt_post(job["url"]) else _gallery_photos(job, s, tmp)
+        if got is None or (not got and not quiet):
+            got = _yt_post_photos(job, s, tmp) if _yt_post(job["url"]) else _gallery_photos(job, s, tmp)
     except Cancelled:
         raise
     except Exception:
@@ -2640,6 +2728,128 @@ def save_photos(job, s, folder, quiet=False):
     shutil.rmtree(tmp, ignore_errors=True)
     job["photo_count"] = job.get("photo_count", 0) + len(final)
     return final
+
+
+# ---------------------------------------------------------------- other sites: fewer requests per look
+# Every request costs a second or more. X asked for a new guest pass before each read (it lasts hours) and Instagram
+# made two requests whose answers are only used for a request yt-dlp can't make here (it needs a browser's
+# handshake, curl_cffi), before the one that has the video.
+X_GUEST = os.path.join(DATA, "x_guest.json")
+
+
+def _speed_up_sites():
+    from yt_dlp.extractor import twitter, instagram
+    tw = twitter.TwitterBaseIE
+    if not getattr(tw, "_vs_patched", False):
+        get_token, call_api = tw._fetch_guest_token, tw._call_api
+
+        def fetch_token(self, display_id):
+            try:
+                with open(X_GUEST) as f:
+                    kept = json.load(f)
+                if time.time() - kept.get("t", 0) < 3600 and kept.get("token"):
+                    self._vs_kept_token = True
+                    return kept["token"]
+            except Exception:
+                pass
+            token = get_token(self, display_id)
+            try:
+                tmp = f"{X_GUEST}.{threading.get_ident()}.tmp"
+                with open(tmp, "w") as f:
+                    json.dump({"t": time.time(), "token": token}, f)
+                os.replace(tmp, X_GUEST)
+            except OSError:
+                pass
+            return token
+
+        def call(self, *a, **k):
+            try:
+                return call_api(self, *a, **k)
+            except Exception:
+                if not getattr(self, "_vs_kept_token", False):
+                    raise
+                self._vs_kept_token = False   # the kept pass was refused: a new one, once
+                try:
+                    os.remove(X_GUEST)
+                except OSError:
+                    pass
+                return call_api(self, *a, **k)
+
+        # X's videos come as plain MP4 files (picture + sound, H.264 + AAC: "/vid/avc1/" in their address) and as
+        # HLS streams. X doesn't say the MP4s' codecs, so the H.264-first rule passed them over for the HLS (two
+        # streams of small pieces, one after the other, then joined: twice as slow, for the same size). Marked, the
+        # MP4 of the same height is chosen, and the HLS list isn't fetched at all (one request less) unless a post
+        # has no MP4 (then the post is read again the usual way).
+        variants, real_extract = tw._extract_variant_formats, twitter.TwitterIE._real_extract
+
+        def q_variants(self, variant, video_id):
+            if ".m3u8" in (variant.get("url") or "") and getattr(self, "_vs_skip_hls", False):
+                self._vs_skipped_hls = True
+                return [], {}
+            fmts, subs = variants(self, variant, video_id)
+            for f in fmts:
+                if "/vid/avc1/" in (f.get("url") or "") and not f.get("vcodec"):
+                    f.update(vcodec="avc1", acodec="mp4a", ext="mp4")
+            return fmts, subs
+
+        def has_video(r):
+            if isinstance(r.get("entries"), list):
+                return all(has_video(e or {}) for e in r["entries"])
+            return bool(r.get("formats") or r.get("url"))
+
+        def q_extract(self, url):
+            self._vs_skip_hls, self._vs_skipped_hls = True, False
+            try:
+                r = real_extract(self, url)
+            finally:
+                self._vs_skip_hls = False
+            if self._vs_skipped_hls and not has_video(r or {}):
+                r = real_extract(self, url)
+            return r
+
+        tw._fetch_guest_token, tw._call_api = fetch_token, call
+        tw._extract_variant_formats, twitter.TwitterIE._real_extract, tw._vs_patched = q_variants, q_extract, True
+
+    ig = instagram.InstagramIE
+    if not getattr(ig, "_vs_patched", False):
+        init, extract, get_json = ig._real_initialize, ig._real_extract, ig._download_json
+
+        def quick(self):
+            return getattr(self, "_vs_quick", True) and not self._is_logged_in and not self._can_impersonate
+
+        def q_init(self):
+            if not quick(self):
+                return init(self)
+
+        def q_json(self, url_or_request, *a, **k):
+            if quick(self) and "get_ruling_for_content" in str(getattr(url_or_request, "url", url_or_request)):
+                return {}
+            return get_json(self, url_or_request, *a, **k)
+
+        def q_extract(self, url):
+            if not quick(self):
+                return extract(self, url)
+            try:
+                return extract(self, url)
+            except Exception:
+                # private, removed, rate-limited…: the usual way, for its exact message (this reader is kept for
+                # the next links: they try the quick way again, the session set up here stays)
+                self._vs_quick = False
+                try:
+                    if not getattr(self, "_vs_inited", False):
+                        init(self)
+                        self._vs_inited = True
+                    return extract(self, url)
+                finally:
+                    self._vs_quick = True
+
+        ig._real_initialize, ig._download_json, ig._real_extract, ig._vs_patched = q_init, q_json, q_extract, True
+
+
+try:
+    _speed_up_sites()
+except Exception as e:   # a newer yt-dlp changed these: everything works as before, just without the shortcuts
+    sys.stderr.write(f"speed-ups: {e}\n")
 
 
 # ---------------------------------------------------------------- "Use my login from" test
