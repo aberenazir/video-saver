@@ -62,6 +62,14 @@ or restarting the Mac, and saves that were still running when you quit carry on 
 | Save videos to | The Finder folder for new videos |
 | A folder per app | YouTube, Instagram, TikTok, X… sub-folders inside your save folder |
 | Make every video Mac-friendly | Converts VP9/AV1/Opus to H.264/AAC MP4 so QuickTime, iMovie, CapCut and ThumbStudio Video open it (on by default) |
+
+**Never stuck converting (3.2):** a conversion whose progress doesn't move for a minute, or that would take longer than
+1.5× the video (at least 10 minutes), is stopped. When the Mac's H.264 encoder can't make a video (8K) or got stuck,
+its HEVC encoder takes over (QuickTime plays it). 1440p / 4K / 8K that no hardware encoder could make keeps its original
+picture (VP9 / AV1 in an MP4, the sound made AAC) instead of hours of software encoding. The copy's bitrate follows the
+original (1.6× for H.264, 1.1× for HEVC, at most the old fixed 45 / 22 / 12 / 6 Mbit/s): a 58 s 4K VP9 video (120 MB)
+became 186 MB instead of 309 MB, same speed, the same look (SSIM 0.971 vs 0.975).
+
 | Use my login from | For posts that need you logged in (Instagram stories, private / age-limited videos): reads that browser's login on this Mac. Chrome asks once for your Mac password ("Always Allow"); Safari needs Full Disk Access for Video Saver |
 | Notifications / Show in Finder when saved | Optional |
 | Update downloader | Sites change often; it also updates itself once a week (used from the next start) |
@@ -117,7 +125,7 @@ to build on another Mac with the same identity.
 | Notifications via `osascript` | Windows notification via PowerShell (built in) |
 | Clipboard via NSPasteboard | Clipboard via the Windows API (ctypes) |
 | Trash via NSFileManager | Recycle Bin via SHFileOperation (if that fails, the old copy is kept, renamed) |
-| H.264 conversion with the hardware encoder (`h264_videotoolbox`) | Software encoder `libx264` |
+| H.264 conversion with the hardware encoder (`h264_videotoolbox`, HEVC for 8K) | Software encoder `libx264` (1080p and smaller; 1440p+ keeps its picture) |
 | Browsers found in /Applications | Browsers found by their profile folders |
 | Data in `~/Library/Application Support/Video Saver` | Data in `%APPDATA%\Video Saver` |
 | "Use my login from" works with Safari, Chrome, Brave, Firefox… | **Only Firefox** works: Chrome, Edge, Brave, Opera and Vivaldi lock their logins on Windows (app-bound encryption, and the file is locked while the browser is open) |

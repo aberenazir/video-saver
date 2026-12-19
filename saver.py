@@ -541,50 +541,102 @@ def media_info(path):
 
 
 def make_mac_friendly(path, progress=None, cancelled=lambda: False):
+    """VP9 / AV1 / Opus become H.264 / AAC in an MP4, so QuickTime, iMovie and editing apps open it. HEVC is tagged hvc1.
+    Never stuck: a conversion whose progress doesn't move for a minute, or that would take longer than 1.5x the video
+    (at least 10 minutes), is stopped. On a Mac the hardware HEVC encoder takes over when the H.264 one can't (8K) or
+    got stuck; 1440p / 4K / 8K no hardware encoder could make keeps its original picture (only the sound made AAC):
+    the software encoder would take hours. `progress` gets a fraction, None (waiting for another conversion) or a text
+    (what is being done now)."""
     vcodec, height, acodec, total = media_info(path)
+    raw = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True, **_NOWIN).stderr
     video_ok = not vcodec or vcodec in ("h264", "hevc")
     audio_ok = not acodec or acodec in ("aac", "mp3", "alac")
-    hev1 = vcodec == "hevc" and "(hev1" in subprocess.run([FFMPEG, "-hide_banner", "-i", path],
-                                                           capture_output=True, text=True, **_NOWIN).stderr
+    hev1 = vcodec == "hevc" and "(hev1" in raw
     if video_ok and audio_ok and not hev1 and path.lower().endswith((".mp4", ".m4v", ".mov", ".mp3", ".m4a")):
         return path
     out = os.path.splitext(path)[0] + ".mp4"
     tmp = os.path.splitext(path)[0] + ".converting.mp4"
-    rate = "45M" if height >= 2000 else "22M" if height >= 1400 else "12M" if height >= 1000 else "6M"
+    cap = 45_000_000 if height >= 2000 else 22_000_000 if height >= 1400 else 12_000_000 if height >= 1000 else 6_000_000
+    src = re.search(r"Duration:.*?bitrate: (\d+) kb/s", raw)
+
+    def rate(factor):
+        # sized from the original: H.264 needs ~1.6x VP9's bits for the same look, HEVC ~1.1x. A fixed rate made a
+        # 1080p VP9 video (~2.5 Mbps) almost 5 times bigger
+        bits = max(2_000_000, min(cap, int(int(src.group(1)) * 1000 * factor))) if src else cap
+        return str(bits)
+
     software = ["-c:v", "libx264", "-crf", "18", "-preset", "fast", "-pix_fmt", "yuv420p"]
-    vargs = (["-c:v", "copy"] if video_ok else  # the Mac's hardware encoder; elsewhere the software one
-             ["-c:v", "h264_videotoolbox", "-b:v", rate, "-pix_fmt", "yuv420p"] if MAC else software)
-    if vcodec == "hevc":
-        vargs += ["-tag:v", "hvc1"]  # so QuickTime plays it
+    keep = ["-c:v", "copy"] + (["-tag:v", "hvc1"] if vcodec == "hevc" else [])
+    tries = [keep] if video_ok else []
+    if not video_ok and MAC:   # the Mac's hardware encoders
+        tries += [["-c:v", "h264_videotoolbox", "-b:v", rate(1.6), "-pix_fmt", "yuv420p"],
+                  ["-c:v", "hevc_videotoolbox", "-b:v", rate(1.1), "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]]
     aargs = ["-c:a", "copy"] if audio_ok else ["-c:a", "aac", "-b:a", "192k"]
     base = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", path]
+    limit = max(600.0, 1.5 * total) if total else 0
 
     def run(cmd):
+        """ffmpeg's result: 0, an error code, or "stuck" / "too slow" when it was stopped for that."""
         p = subprocess.Popen(cmd[:1] + ["-progress", "pipe:1", "-nostats"] + cmd[1:], stdout=subprocess.PIPE,
                              text=True, **_NOWIN)
+        state = {"at": -1, "moved": time.time(), "why": None}
+        start = time.time()
+
+        def watch():
+            while p.poll() is None:
+                time.sleep(2)
+                now = time.time()
+                why = ("stuck" if now - state["moved"] > 60 else
+                       "too slow" if limit and state["at"] > 0 and (now - start) / state["at"] * total > limit
+                       and now - start > 60 else
+                       "too slow" if limit and now - start > limit else None)
+                if why and p.poll() is None:
+                    state["why"] = why
+                    p.kill()
+
+        threading.Thread(target=watch, daemon=True).start()
         for line in p.stdout:
             if cancelled():
                 p.kill()
                 break
-            if line.startswith("out_time_us=") and total and progress:
+            if line.startswith("out_time_us="):
                 try:
-                    progress(min(1.0, int(line.split("=", 1)[1]) / 1e6 / total))
+                    at = int(line.split("=", 1)[1]) / 1e6
                 except ValueError:
-                    pass
-        return p.wait()
+                    continue
+                if at > state["at"]:
+                    state["at"], state["moved"] = at, time.time()
+                if total and progress:
+                    progress(min(1.0, at / total))
+        rc = p.wait()
+        return state["why"] or rc
 
     if not _CONVERT_LOCK.acquire(blocking=False):
         if progress:
             progress(None)
         _CONVERT_LOCK.acquire()
     try:
-        rc = run(base + vargs + aargs + ["-movflags", "+faststart", tmp])
-        if rc != 0 and not video_ok and MAC and not cancelled():  # no hardware encoder: software one
-            rc = run(base + software + aargs + ["-movflags", "+faststart", tmp])
+        rc = 1
+        for n, vargs in enumerate(tries):
+            if n and progress:
+                progress("Making it Mac-friendly (HEVC)…")
+            rc = run(base + vargs + aargs + ["-movflags", "+faststart", tmp])
+            if rc == 0 or cancelled():
+                break
+        if rc != 0 and not video_ok and not cancelled():
+            if height >= 1400 or rc in ("stuck", "too slow"):
+                # no hardware encoder could make it (or it got stuck / was far too slow): the software encoder would
+                # take hours. The picture is kept as the site sent it (VP9 / AV1: browsers, VLC, IINA play it), only
+                # the sound is made AAC; an MP4 like the others, in seconds
+                if progress:
+                    progress("Keeping the original picture (it can't be converted quickly)…")
+                rc = run(base + keep + aargs + ["-movflags", "+faststart", tmp])
+            else:   # no hardware encoder (Windows, an Intel Mac without one): the software one (1080p and smaller)
+                rc = run(base + software + aargs + ["-movflags", "+faststart", tmp])
         if cancelled():
             raise Cancelled()
         if rc != 0:
-            raise RuntimeError("Could not convert the video to a Mac-friendly MP4")
+            raise RuntimeError("Could not convert the video to a Mac-friendly MP4" + (f" ({rc})" if isinstance(rc, str) else ""))
     finally:
         _CONVERT_LOCK.release()
         if cancelled() and os.path.exists(tmp):
@@ -1156,9 +1208,12 @@ def _work(job):
                 def conv(frac, k=k):
                     if frac is None:
                         job["detail"] = "Waiting for another video to finish converting…"
+                    elif isinstance(frac, str):   # another way (HEVC, the original picture kept)
+                        job["detail"] = job["_conv_step"] = frac
                     else:
-                        job["detail"] = "Making it Mac-friendly (H.264)… " + f"{round(frac * 100)}%"
+                        job["detail"] = (job.get("_conv_step") or "Making it Mac-friendly (H.264)…") + f" {round(frac * 100)}%"
                         job["progress"] = 97 + min(2, int(frac * 3))
+                job.pop("_conv_step", None)
                 p = make_mac_friendly(p, conv, lambda: job["_cancel"])
             stem, ext = os.path.splitext(p)
             if stem.endswith("...") and not os.path.exists(stem[:-3].rstrip() + "…" + ext):
