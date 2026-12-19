@@ -541,7 +541,8 @@ def media_info(path):
 
 
 def make_mac_friendly(path, progress=None, cancelled=lambda: False):
-    """VP9 / AV1 / Opus become H.264 / AAC in an MP4, so QuickTime, iMovie and editing apps open it. HEVC is tagged hvc1.
+    """VP9 / AV1 / Opus become H.264 / AAC in an MP4 (1440p and bigger: HEVC, much faster), so QuickTime, iMovie and
+    editing apps open it. HEVC is tagged hvc1.
     Never stuck: a conversion whose progress doesn't move for a minute, or that would take longer than 1.5x the video
     (at least 10 minutes), is stopped. On a Mac the hardware HEVC encoder takes over when the H.264 one can't (8K) or
     got stuck; 1440p / 4K / 8K no hardware encoder could make keeps its original picture (only the sound made AAC):
@@ -569,8 +570,13 @@ def make_mac_friendly(path, progress=None, cancelled=lambda: False):
     keep = ["-c:v", "copy"] + (["-tag:v", "hvc1"] if vcodec == "hevc" else [])
     tries = [keep] if video_ok else []
     if not video_ok and MAC:   # the Mac's hardware encoders
-        tries += [["-c:v", "h264_videotoolbox", "-b:v", rate(1.6), "-pix_fmt", "yuv420p"],
-                  ["-c:v", "hevc_videotoolbox", "-b:v", rate(1.1), "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]]
+        h264 = ["-c:v", "h264_videotoolbox", "-b:v", rate(1.6), "-pix_fmt", "yuv420p"]
+        hevc = ["-c:v", "hevc_videotoolbox", "-b:v", rate(1.1), "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
+        # 1440p / 4K / 8K: HEVC first. The H.264 encoder is the slow part there (4K at 60 fps: ~0.6x the video's
+        # length, whatever reads the file). HEVC took ~1.7x less time in a test (both the same in Low Power Mode) and
+        # makes a ~30% smaller file at the same quality; Macs, iPhones, QuickTime, iMovie, Final Cut and Chrome play
+        # it. 1080p and smaller stay H.264 (plays everywhere; YouTube usually sends those as H.264 already)
+        tries += [hevc, h264] if height >= 1400 else [h264, hevc]
     aargs = ["-c:a", "copy"] if audio_ok else ["-c:a", "aac", "-b:a", "192k"]
     base = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", path]
     limit = max(600.0, 1.5 * total) if total else 0
@@ -619,7 +625,7 @@ def make_mac_friendly(path, progress=None, cancelled=lambda: False):
         rc = 1
         for n, vargs in enumerate(tries):
             if n and progress:
-                progress("Making it Mac-friendly (HEVC)…")
+                progress("Making it Mac-friendly (%s)…" % ("HEVC" if "hevc_videotoolbox" in vargs else "H.264"))
             rc = run(base + vargs + aargs + ["-movflags", "+faststart", tmp])
             if rc == 0 or cancelled():
                 break

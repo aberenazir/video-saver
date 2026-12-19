@@ -133,7 +133,7 @@ dialog h3{margin:0 0 14px}
     <input type="checkbox" id="sDate" onchange="setS({date_in_name:this.checked})"></div>
   <div class="row"><label>Add dates to videos I saved before<span class="hint" id="datingTxt"></span></label>
     <button class="btn small" id="datingBtn" onclick="addDates()">Add dates</button></div>
-  <div class="row"><label for="sMac"><span id="macLabel">Make every video Mac-friendly</span><span class="hint" id="macHint">Converts to H.264 + AAC MP4 when needed, so it opens in QuickTime, iMovie, CapCut and ThumbStudio Video. 4K YouTube can take a few minutes.</span></label>
+  <div class="row"><label for="sMac"><span id="macLabel">Make every video Mac-friendly</span><span class="hint" id="macHint">Converts to H.264 + AAC MP4 when needed (HEVC for 1440p and 4K, which is faster and smaller), so it opens in QuickTime, iMovie, CapCut and ThumbStudio Video. 4K YouTube can take a few minutes.</span></label>
     <input type="checkbox" id="sMac" onchange="setS({mac_friendly:this.checked})"></div>
   <div class="row"><label for="sBrowser">Use my login from<span class="hint" id="loginHint">For posts you need to be logged in to see (Instagram stories, private or age-limited videos). ThumbStudio Video Saver reads that browser's login on this Mac only; it never sees your password. Chrome may ask once for your Mac password: choose "Always Allow".</span></label>
     <div style="display:flex;flex-direction:column;gap:6px;align-items:flex-end"><select id="sBrowser" onchange="setS({browser:this.value}); $('loginResult').textContent=''"></select>
