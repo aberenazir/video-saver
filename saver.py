@@ -541,7 +541,7 @@ def media_info(path):
 
 
 def make_mac_friendly(path, progress=None, cancelled=lambda: False):
-    """VP9 / AV1 / Opus become H.264 / AAC in an MP4 (1440p and bigger: HEVC, much faster), so QuickTime, iMovie and
+    """VP9 / AV1 / Opus become H.264 / AAC in an MP4 (1440p and bigger: HEVC, ~30% smaller), so QuickTime, iMovie and
     editing apps open it. HEVC is tagged hvc1.
     Never stuck: a conversion whose progress doesn't move for a minute, or that would take longer than 1.5x the video
     (at least 10 minutes), is stopped. On a Mac the hardware HEVC encoder takes over when the H.264 one can't (8K) or
@@ -572,10 +572,10 @@ def make_mac_friendly(path, progress=None, cancelled=lambda: False):
     if not video_ok and MAC:   # the Mac's hardware encoders
         h264 = ["-c:v", "h264_videotoolbox", "-b:v", rate(1.6), "-pix_fmt", "yuv420p"]
         hevc = ["-c:v", "hevc_videotoolbox", "-b:v", rate(1.1), "-pix_fmt", "yuv420p", "-tag:v", "hvc1"]
-        # 1440p / 4K / 8K: HEVC first. The H.264 encoder is the slow part there (4K at 60 fps: ~0.6x the video's
-        # length, whatever reads the file). HEVC took ~1.7x less time in a test (both the same in Low Power Mode) and
-        # makes a ~30% smaller file at the same quality; Macs, iPhones, QuickTime, iMovie, Final Cut and Chrome play
-        # it. 1080p and smaller stay H.264 (plays everywhere; YouTube usually sends those as H.264 already)
+        # 1440p / 4K / 8K: HEVC first. It takes the same time as H.264 (4K at 60 fps: ~0.6x the video's length; the
+        # encoder is the limit, whatever reads the file) and makes a ~30% smaller file at the same quality; Macs,
+        # iPhones, QuickTime, iMovie, Final Cut and Chrome play it. 1080p and smaller stay H.264 (plays everywhere;
+        # YouTube usually sends those as H.264 already)
         tries += [hevc, h264] if height >= 1400 else [h264, hevc]
     aargs = ["-c:a", "copy"] if audio_ok else ["-c:a", "aac", "-b:a", "192k"]
     base = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", path]
@@ -1217,7 +1217,7 @@ def _work(job):
                     elif isinstance(frac, str):   # another way (HEVC, the original picture kept)
                         job["detail"] = job["_conv_step"] = frac
                     else:
-                        job["detail"] = (job.get("_conv_step") or "Making it Mac-friendly (H.264)…") + f" {round(frac * 100)}%"
+                        job["detail"] = (job.get("_conv_step") or "Making it Mac-friendly…") + f" {round(frac * 100)}%"
                         job["progress"] = 97 + min(2, int(frac * 3))
                 job.pop("_conv_step", None)
                 p = make_mac_friendly(p, conv, lambda: job["_cancel"])

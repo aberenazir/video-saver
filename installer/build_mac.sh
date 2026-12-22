@@ -15,7 +15,9 @@ ARCH="$(uname -m)"; [ "$ARCH" = "arm64" ] && DENO_ARCH=aarch64 || DENO_ARCH=x86_
 mkdir -p "$WORK" "$OUT"
 
 echo "1/5 Python and packages"
-[ -x "$VENV/bin/python" ] || uv venv -q "$VENV" --python 3.12
+# (made again when it holds another Python: a 3.9 one from elsewhere would get an old yt-dlp)
+"$VENV/bin/python" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' 2>/dev/null \
+  || uv venv -q --clear "$VENV" --python 3.12
 if [ -n "${NO_UPDATE:-}" ]; then   # NO_UPDATE=1: build with the packages already installed (slow internet)
   uv pip install -q --offline --python "$VENV/bin/python" -r "$SRC/installer/requirements.txt" pyinstaller \
     || { echo "!! a package is missing: run once without NO_UPDATE"; exit 1; }

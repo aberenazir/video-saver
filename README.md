@@ -62,6 +62,9 @@ or restarting the Mac, and saves that were still running when you quit carry on 
 | Save videos to | The Finder folder for new videos |
 | A folder per app | YouTube, Instagram, TikTok, X… sub-folders inside your save folder |
 | Make every video Mac-friendly | Converts VP9/AV1/Opus to H.264/AAC MP4 (1440p / 4K / 8K: HEVC) so QuickTime, iMovie, CapCut and ThumbStudio Video open it (on by default) |
+| Use my login from | For posts that need you logged in (Instagram stories, private / age-limited videos): reads that browser's login on this Mac. Chrome asks once for your Mac password ("Always Allow"); Safari needs Full Disk Access for Video Saver |
+| Notifications / Show in Finder when saved | Optional |
+| Update downloader | Sites change often; it also updates itself once a week (used from the next start) |
 
 **Never stuck converting (3.2):** a conversion whose progress doesn't move for a minute, or that would take longer than
 1.5× the video (at least 10 minutes), is stopped. When the Mac's H.264 encoder can't make a video (8K) or got stuck,
@@ -70,15 +73,10 @@ picture (VP9 / AV1 in an MP4, the sound made AAC) instead of hours of software e
 original (1.6× for H.264, 1.1× for HEVC, at most the old fixed 45 / 22 / 12 / 6 Mbit/s): a 58 s 4K VP9 video (120 MB)
 became 186 MB instead of 309 MB, same speed, the same look (SSIM 0.971 vs 0.975).
 
-**1440p / 4K / 8K become HEVC (3.2):** on a Mac they are converted to HEVC first, H.264 only if that fails. For 4K
-the H.264 encoder is the slow part (a 4K 60 fps video takes ~0.6x its length; reading the file with the Mac's
-video chip doesn't change that). HEVC made a 31 s 4K VP9 clip 119 MB instead of 168 MB at slightly better quality
-(SSIM 0.988 vs 0.987) and took 11.7 s instead of 19.9 s in one test on an M3 Max (both ~19.5 s in Low Power Mode).
+**1440p / 4K / 8K become HEVC (3.2):** on a Mac they are converted to HEVC first, H.264 only if that fails. HEVC
+made a 31 s 4K VP9 clip 119 MB instead of 168 MB at the same quality (SSIM 0.988 vs 0.987). It isn't faster: both
+take ~0.6x the length of a 4K 60 fps video on an M3 Max (reading the file with the video chip doesn't change that).
 QuickTime, iMovie, Final Cut, Photos, iPhones and Chrome play it. 1080p and smaller stay H.264.
-
-| Use my login from | For posts that need you logged in (Instagram stories, private / age-limited videos): reads that browser's login on this Mac. Chrome asks once for your Mac password ("Always Allow"); Safari needs Full Disk Access for Video Saver |
-| Notifications / Show in Finder when saved | Optional |
-| Update downloader | Sites change often; it also updates itself once a week (used from the next start) |
 
 ## Install it on any Mac or Windows PC (no Python, Terminal or Claude Code needed)
 
